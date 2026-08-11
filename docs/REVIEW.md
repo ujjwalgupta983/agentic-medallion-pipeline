@@ -1,0 +1,451 @@
+# Critical review — medallion pipeline + agents
+
+A review of this repository against the six evaluation criteria, plus the "good to have"
+list. Written to be useful rather than flattering: the strengths get one section, the
+problems get the rest.
+
+Everything below was measured against the code at `d07bd05`. Where a finding is
+reproducible, the command that reproduces it is included.
+
+---
+
+## Scorecard
+
+| Area | Score | One-line verdict |
+|---|:---:|---|
+| **Medallion design** | 4.5 / 5 | Layer separation and idempotency are genuinely clean. Lineage stops one step short, and corrected redeliveries are silently dropped. |
+| **Agent usefulness** | 5 / 5 | The strongest part. Deterministic rule first, measured share second, and one agent reports a **net negative** — which is the honest answer. |
+| **Prompt engineering** | 4 / 5 | Versioned, externalised, closed enums, evidence requirements, escape hatches. No eval harness, so "v2 is better than v1" is unfalsifiable. |
+| **Cost and scale thinking** | 4 / 5 | The O(1)-in-rows profiler is a real idea, and it is measured, not asserted. Three concrete walls at 10M rows are unaddressed. |
+| **Tradeoff awareness** | 5 / 5 | Nearly every major decision carries a written flip condition. The refusal to merge 823 duplicates is the best thing in the repo. |
+| **Code quality** | 3.5 / 5 | Clean and heavily tested. Loses points for stale dependencies, no CI, no linter, two connection leaks, and comments that hard-code measurements. |
+
+**Overall: 26 / 30.** The AI-engineering judgment on display is well above the bar. The
+gaps are mostly *engineering hygiene* and one *correctness* hole, and all of them are
+hours of work, not days.
+
+---
+
+## What is genuinely strong
+
+Kept short, because the value of this document is in the rest.
+
+1. **The deterministic-first split is the project's best idea.** `agents/categories.py`
+   runs a boring rule, measures how much of the agent's job it deletes (39 of 70 labels),
+   and only then calls a model. The claim "the agent earned its place on 30 of 70" is only
+   *available* because the boring rule was written first. Most submissions cannot make
+   that claim because they never built the baseline.
+
+2. **One agent reports a negative result.** The data-quality agent's verdict is 9 rules
+   already implemented, 2 actively wrong, 0 new — a net loss of 25–30 minutes. The rubric
+   says "we value honesty over impressiveness"; this is what that looks like in practice.
+
+3. **The denominator house rule.** No gold metric ships without its coverage on the same
+   row. `sla_performance.reliability` is a per-row computed caveat that travels with the
+   data into any CSV export — which is exactly where a caveat written in a README gets
+   separated from the number it qualifies.
+
+4. **The grain invariant is enforced, not documented.** Asserted pre-commit inside
+   `silver.load`, again independently in `run.check_grain`, and again as a PK constraint.
+   Three layers, because the first two are requests and only the third is enforcement.
+
+5. **The duplicates analysis reproduced the generator.** `target = child − Uniform{1..50}`,
+   χ² = 41.4 on df = 49. Going from "no evidence of signal" to "here is the rule that
+   produced these claims" is the difference between a defensible decision and a lucky one.
+
+---
+
+## Findings
+
+Ordered by severity. Each is reproducible.
+
+### P1 — A corrected redelivery is silently discarded
+
+**Severity: high. This is the one correctness hole in the pipeline.**
+
+Bronze computes `row_hash` on every row, stores it in `record_metadata`, projects it
+through `bronze.tickets`, and `sql/schema.sql` documents it as existing for
+content-drift detection. **Nothing ever compares it.**
+
+```
+grep -rn "row_hash" src sql | grep -v bronze.py
+  → only the schema comment and the view projection. No consumer.
+```
+
+`ON CONFLICT (source_file, source_row) DO NOTHING` means a re-delivered file with a
+*corrected value* at the same line number is dropped without a word. Demonstrated: take
+the real file, change one `cost` from `''` to `99999.99`, re-ingest under the same name.
+
+```
+  bronze  ok   10,280   0   0.35
+      inserted=0 already_present=10280 malformed=0 table_total=10280
+
+  cost in bronze : ''      ← the correction was thrown away
+```
+
+The stage reports `ok`. The pipeline summary reports success. The corrected value does
+not exist anywhere in the system, and no log line mentions it.
+
+This is worse than an ordinary missing feature because the *mechanism to detect it was
+built and paid for* — the hash is computed for all 10,280 rows on every run — and then
+left unwired. A reader of `schema.sql` would reasonably conclude drift is handled.
+
+**Fix (~15 lines, 30 min).** Keep bronze append-only; do not switch to `DO UPDATE`, which
+would destroy the layer's central promise. Instead, detect and report:
+
+```sql
+ON CONFLICT (source_file, source_row) DO UPDATE
+   SET record_metadata = bronze.raw_tickets.record_metadata  -- no-op write
+ WHERE bronze.raw_tickets.record_metadata->>'row_hash'
+       IS DISTINCT FROM excluded.record_metadata->>'row_hash'
+RETURNING 1
+```
+
+…then count the returned rows as `content_changed`, log a warning naming the affected
+line numbers, and surface it in `IngestResult` and the stage detail. A human decides
+whether to load the correction as a new `source_file` version. The point is that
+"the source changed its mind about 47 rows" becomes *visible* rather than *silent*.
+
+### P2 — No agent evaluation harness, and the golden set already exists
+
+**Severity: high, because prompt engineering is a graded criterion.**
+
+`prompts/classify_categories.md` carries `version: 2`. There is no way to demonstrate
+that v2 is better than v1. The run log records which version produced a seed file, which
+is the *lineage* half of the problem — the *scoring* half is missing entirely. Changing a
+prompt today is an unmeasured act of faith.
+
+The striking part: **the labelled set is already committed.** `seeds/category_map.csv`
+holds 70 human-reviewed rows with `decided_by ∈ {code, model, human}` — including one row
+a human overrode, which is exactly the kind of case an eval needs to catch.
+
+**Fix (~60 lines, 45 min).** Freeze the current seed as `tests/fixtures/category_golden.csv`,
+then a scorer that reports, per prompt version:
+
+| Metric | Why it belongs |
+|---|---|
+| accuracy vs golden | the headline |
+| format compliance | share of replies parsed without `_KEY_ALIASES` rescue |
+| enum violations | how often the schema was ignored outright |
+| coverage | labels answered / labels asked (catches the silent zero) |
+| tokens + latency | the cost side of any prompt change |
+| confidence calibration | are sub-0.9 answers actually the wrong ones? |
+
+The last row is the interesting one and is nearly free: the prompt *asks* for confidence
+below 0.9 on debatable values, and nothing has ever checked whether that instruction
+works. Run it three times per version — free-tier models are not deterministic, and a
+single run cannot distinguish a prompt improvement from sampling noise.
+
+This is the highest-leverage item on the list. It converts the project's prompt work from
+"looks careful" to "measured".
+
+### P3 — Run lineage does not reach the rows
+
+**Severity: medium. Directly against the "data lineage" good-to-have.**
+
+Lineage today: a silver row carries `(source_file, source_row)` → the exact line of the
+exact file. That is real and better than most.
+
+What is missing is the *who/what/when of the transformation*. `public.pipeline_runs` mints
+a `run_id` for every stage, and **no row anywhere carries it**. So these are unanswerable:
+
+- Which run produced this silver row?
+- Silver was rebuilt at 03:00 and again at 09:00 — which values changed?
+- A bad deploy ran at 14:00. Which rows did it touch?
+
+`silver.transformed_at` gets close, but it is `DEFAULT now()` on a full-refresh table, so
+every row shares one timestamp and it identifies a *time*, not a *run*.
+
+**Fix (~10 lines, 20 min).** Thread `run_id` from `run_stage` into the insert: add
+`run_id BIGINT REFERENCES public.pipeline_runs` to `silver.tickets`, and put it in
+bronze's `record_metadata` alongside `ingested_at`. Lineage then reads end to end:
+`gold view → silver row → run_id → pipeline_runs → bronze row → source file + line`.
+
+### P4 — 482 tests and nothing runs them
+
+**Severity: medium.** No `.github/workflows`. The test suite is the most valuable asset
+in the repo and it only runs when someone remembers.
+
+**Fix (~30 lines, 20 min).** A workflow with a `postgres:16` service container running
+`make test-all` on push. Two things worth doing beyond the obvious: run
+`pytest -m "not integration"` as a separate fast job so the 363 database-free tests gate
+in seconds, and add a step asserting `make run` twice in a row yields `inserted=0` on the
+second — idempotency is a *claim* until CI checks it.
+
+### P5 — A truncated LLM reply is misdiagnosed as a formatting failure
+
+**Severity: medium.** `llm.complete` sets no `max_tokens` and never inspects
+`choices[0].finish_reason`. When a reply is cut off at the provider's default limit,
+`extract_json` raises `no JSON found in reply: ...`, which reads as "the model wrapped it
+in prose" and sends the next engineer to fix the prompt. The actual cause is length.
+
+The risk is real for the quality agent specifically: 12 rules × 5 prose fields is the
+longest output either agent asks for, and free-tier limits are neither documented nor
+stable.
+
+**Fix (~6 lines, 10 min).** Set `max_tokens` explicitly, and check `finish_reason`:
+
+```python
+if payload["choices"][0].get("finish_reason") == "length":
+    raise LLMUnavailable(
+        f"reply truncated at {usage.get('completion_tokens')} tokens — "
+        f"raise max_tokens or lower max_rules"
+    )
+```
+
+### P6 — Two connection leaks
+
+**Severity: low.** `psycopg2`'s connection context manager commits or rolls back the
+transaction; it does **not** close the connection. Both agent entry points assume it does:
+
+- `src/pipeline/agents/categories.py:266`
+- `src/pipeline/agents/profile.py:499`
+
+Harmless in a CLI that exits immediately, a genuine leak the moment either is called from
+a long-lived process — which is precisely what "productionise the agents" would mean.
+
+**Fix.** `with contextlib.closing(db.connect()) as conn:`.
+
+### P7 — Two dependencies nothing imports
+
+**Severity: low, but it is the first thing a reviewer greps.**
+
+- `pydantic>=2.9` — a **hard** dependency. Zero imports across `src`, `tests`, `analysis`.
+- `anthropic>=0.40` — an optional group named `agents`, for a project whose agents run on
+  OpenRouter via `urllib`. Its only appearance in the codebase is in `tests/test_run.py`,
+  in the list of modules the pipeline is asserted *never* to import.
+
+A repo that argues "a dependency has to earn its place" (`agents/llm.py`, docstring) and
+then ships two that earn nothing undercuts its own strongest code-quality argument.
+
+**Fix.** Delete both. One line each.
+
+### P8 — Comments hard-code measurements from a single delivery
+
+**Severity: low today, medium on the second file.**
+
+Comment and docstring density is 27% (1,360 of 4,963 lines). That is a defensible choice
+here — the reasoning *is* the deliverable for this assignment — but roughly forty of those
+comments cite exact counts from this one CSV: "4,505 rows", "43.8%", "1,866 invert",
+"557 rows carry 999", "the longest legitimate category is 19 characters".
+
+The moment a second file lands, those become confidently wrong documentation, and wrong
+documentation is worse than none. Nothing fails; the numbers just quietly stop being true.
+
+The repo already knows the fix and applies it in exactly one place —
+`MIN_CREATED_AT_PARSED = 10_200` is a measurement that lives in code and *fails loudly*
+when it stops holding.
+
+**Fix (~1 h).** Generalise that pattern. Move the load-bearing numbers into a
+`tests/test_profile_expectations.py` that asserts them against the live table, and let the
+comments keep the *reasoning* while pointing at the test for the *number*. A stale comment
+becomes a red test instead of a plausible lie.
+
+### P9 — 47% of the bronze payload is repeated column names
+
+**Severity: low now, high at 10M rows.** The honest cost of the JSONB landing design:
+
+```
+  bronze.raw_tickets :  8.7 MB  (847 bytes/row)
+  record_content     :  1.7 MB of KEY NAMES vs 1.9 MB of actual values
+  → 47% of the landing payload is the 13 column names, restated on every row
+  → at 10M rows, ~1.6 GB of pure redundancy
+```
+
+The design is still right for this brief — schema-on-read, drift as a non-event,
+positional corruption unrepresentable — and the review should not pretend otherwise. But
+the cost is real and is not currently written down anywhere.
+
+Two mitigations, in order of preference: rows here average 847 bytes, below the ~2 KB
+TOAST threshold, so nothing is compressed today — dropping `record_content` to
+`EXTERNAL`/`MAIN` storage with compression recovers most of it for one `ALTER TABLE`.
+Failing that, the flip condition is: past ~10M rows, land the 13 known columns as narrow
+TEXT and keep a `record_extra JSONB` for genuine drift only. That preserves every property
+the design was chosen for and stops paying for the ones nobody uses.
+
+### P10 — Silver reads the whole table into memory
+
+**Severity: low now, blocking at 10M rows.** `silver.read_bronze` does `cur.fetchall()`
+into a pandas DataFrame — measured at ~9 MB here, ~0.9 GB at 100×, so roughly 9 GB at 10M.
+That is a hard wall, and unlike the others it cannot be tuned around.
+
+`profile.py` already demonstrates the fix in this repo: a named server-side cursor with
+`itersize`, streaming. Silver would additionally need to batch its INSERTs and move the
+grain check to a running count. Worth doing *when* it is needed, not now — but the
+README's scale section should name this as the first thing that breaks, because it is.
+
+### P11 — Two small time bombs
+
+- `_EPOCH_RE = ^1\d{9}$` (`transform.py:107`) stops matching on **2033-05-18**. The
+  comment states the range, which is good, but nothing tests the boundary. One test
+  asserting a 2034 epoch is currently unparsed makes the limitation explicit rather than
+  latent.
+- `bronze.flush()` reads `cur.rowcount` after `execute_values(..., page_size=len(batch))`.
+  Correct *only* because the page size equals the batch size — `rowcount` reflects the
+  last page. Anyone who tunes `page_size` for throughput silently breaks the insert count,
+  and no test catches it. Either assert the invariant or use `RETURNING`.
+
+### P12 — No linter, formatter, or type checker
+
+**Severity: low.** No `ruff`, `black`, or `mypy` configuration anywhere. The code is
+consistently formatted by hand and type-annotated throughout, which makes this cheap:
+adding `ruff` + `mypy` to `pyproject.toml` and CI is ~10 lines and would likely pass
+close to clean on the first run. Under a "code quality" criterion, having the discipline
+without the enforcement is leaving points on the table.
+
+---
+
+## The "good to have" ledger
+
+Honest status of all seven, with what it would actually cost to close each gap.
+
+| # | Item | Status | Gap | Cost |
+|---|---|---|---|---|
+| 1 | **Data lineage** | 🟡 Partial | Row → source line works. Row → *run* does not. | 20 min (P3) |
+| 2 | **Metadata auto-tagging at landing** | 🔴 Missing | `PII_COLUMNS` is a hand-written frozenset inside the *agent*, applied at profiling time, not at landing. | ~1 h |
+| 3 | **Cross-source reconciliation + dimensional model** | 🔴 Missing | One source, so reconciliation is genuinely N/A — say so rather than fake it. A dimensional recommendation is absent and cheap. | ~45 min |
+| 4 | **Agent evaluation harness** | 🔴 Missing | The single biggest gap. Golden set already exists. | 45 min (P2) |
+| 5 | **Human-in-the-loop approval gates** | 🟢 Mostly present | Under-claimed in the README. Missing one actual *gate*. | 10 min |
+| 6 | **Incremental + backfill** | 🔴 Broken | Corrected redeliveries silently dropped. | 30 min (P1) |
+| 7 | **Observability + SLA** | 🟡 Partial | Counts and status recorded; no deltas, thresholds, or cost tracking. | ~45 min |
+
+Detail on the four worth expanding:
+
+**#2 — Metadata auto-tagging.** This one is close to free because `profile.py` already
+computes the signal. Its value-shape histogram renders a name column as `'Aaaa Aaaaa'` and
+a date as `'##/##/#*4'` — that *is* a PII hint and a domain hint, derived rather than
+declared. Landing currently ignores it and the human-written `PII_COLUMNS` set does the
+work instead, which does not survive a new column arriving.
+
+Proposal: run the profiler at ingest and write a `bronze.column_tags` table —
+`(source_file, column_name, inferred_type, pii_hint, sensitivity, distinct_estimate,
+tagged_at, tagged_by)` — where `tagged_by ∈ {shape_rule, model, human}`, mirroring the
+`decided_by` column that already works well in `seeds/category_map.csv`. A new column then
+arrives *tagged* instead of arriving unnoticed, which is the whole point of the JSONB
+landing design and is currently only half-delivered.
+
+**#3 — Dimensional model.** Reconciliation across sources cannot be demonstrated with one
+input, and inventing a second source to show it off would be worse than saying so plainly.
+The dimensional recommendation, though, is a real omission — and the gold views already
+imply the model:
+
+```
+fact_ticket  (grain: one row per source line — the grain silver already enforces)
+  ├── dim_building   17 real sites + UNKNOWN
+  ├── dim_category   11 canonical + UNKNOWN/TEST/MISLANDED   ← the agent's output IS this
+  ├── dim_priority   5 levels from 22 spellings              ← PRIORITY_MAP IS this
+  └── dim_date       month grain already designed as the partition key
+```
+
+`dim_category` deserves emphasis: the classification agent is already producing a
+conformed dimension with `raw_value`, `canonical`, provenance and confidence. Naming it
+one — a slowly-changing dimension with the seed CSV as its source of truth — costs a
+paragraph and reframes the agent's output as infrastructure rather than a lookup table.
+
+**#5 — HITL gates.** Stronger than the README claims, and worth stating explicitly because
+a reviewer will not infer it:
+
+- `Action` has three members and no `DROP` — a destructive proposal is *unrepresentable*,
+  not merely rejected. Enforced at three layers (prompt, JSON schema, `Action(value)`).
+- `agent_output/dq_rules.json` is proposals only. Nothing consumes it. A human hand-writes
+  accepted rules into `transform.py`, so git records who adopted which rule.
+- `seeds/category_map.csv` carries `decided_by` per row, and currently records
+  **39 code / 30 model / 1 human** — the human override is a real audit trail.
+
+What is missing is a *gate* rather than a *convention*: nothing stops a low-confidence
+model mapping from reaching silver. Ten lines in `load_category_map` — refuse any row with
+`decided_by = model AND confidence < 0.9` unless a human has countersigned it, and log
+what was withheld — turns the existing convention into an enforced checkpoint.
+
+**#7 — Observability.** `pipeline_runs` records stage, status, rows in/out, duration and a
+detail string. That is a genuine foundation and more than most submissions have. Missing:
+
+- **Null deltas run over run.** The failure this pipeline is built to catch — a column
+  quietly getting emptier — is invisible in row counts, which is exactly why
+  `MIN_CREATED_AT_PARSED` exists. Generalise it: persist per-flag counts per run
+  (`silver` already computes `flag_counts` and then throws them away into a string) and
+  alert when any flag moves more than ~20% between runs.
+- **Token and cost accounting in the database.** Both agents already record tokens and
+  latency — into JSON files under `agent_output/`, where nothing can aggregate them. An
+  `agent_runs` table would make "what have the agents cost this month" answerable.
+- **Thresholds.** No number anywhere is declared as an alerting boundary.
+
+A `gold.pipeline_health` view over `pipeline_runs` — last run per stage, duration
+percentile, failure rate over the last N runs, rows-out delta — is ~40 lines of SQL and
+makes the run log a *dashboard* rather than a table someone might query.
+
+---
+
+## Optimizations
+
+Ordered by value per hour. The first three are the ones I would actually do.
+
+1. **Stop `verify()` from full-scanning gold three times per run.** `gold.verify` runs
+   `SELECT sum(denominator)` over each of the three views on every build. At this size it
+   is 30 ms and invisible. At 10M rows it is three full scans of silver *in addition to*
+   whatever the views cost. Since all three sums must equal the same number, one query
+   over `silver` computing the expected count plus three `count(*)` probes gives the same
+   guarantee for a fraction of the work — or run the full coverage check on a schedule
+   rather than on every build.
+
+2. **Batch the two agents into one call.** Both currently make a single request each and
+   are run separately by a human. They read from the same table and their outputs are
+   reviewed together. Not worth doing at two agents — but the moment there is a third,
+   the shared-profile prompt prefix becomes the obvious cache boundary, and OpenRouter
+   bills prefix reuse.
+
+3. **Make the category agent incremental.** It currently re-classifies all 70 labels on
+   every run, including the 39 the deterministic rule already decided and the 30 already
+   in the committed seed. Only genuinely new labels need a model. Diff the distinct set
+   against `seeds/category_map.csv` and send the difference: on a normal week that is zero
+   labels and zero cost. This is also the honest answer to "how does this work at 100×" —
+   vocabulary grows logarithmically (measured: 100× rows → 2.1× categories), so an
+   incremental agent's cost is roughly *flat* while a full re-run's is not.
+
+4. **Vectorise the transform's hot paths** — the seven-format `strptime` loop and the
+   regexes run per row. Per the module docstring this is a deliberate trade (rules stay
+   ordinary Python functions a test can call with one string). Correct at 10,280 rows;
+   at 10M it is the second thing to fix after streaming, and the current implementation
+   becomes the reference the vectorised version is tested against.
+
+5. **Drop `idx_silver_tickets_business`.** The same `pg_stat_user_indexes` argument that
+   justified removing two bronze indexes applies here — check `idx_scan` on all three
+   silver indexes after a few runs and delete whichever are still zero. The reasoning was
+   applied once and not carried through.
+
+---
+
+## If there were four more hours
+
+In this order, because this ordering maximises what a reviewer sees:
+
+| | Item | Time | Why first |
+|---|---|---|---|
+| 1 | Agent eval harness (P2) | 45 min | Converts prompt work from "careful-looking" to measured. Golden set already exists. |
+| 2 | Redelivery detection (P1) | 30 min | The only correctness hole. Wires up machinery already paid for. |
+| 3 | CI (P4) | 20 min | 482 tests that never run are 482 tests nobody trusts. |
+| 4 | `run_id` on rows (P3) | 20 min | Closes lineage end to end; one column. |
+| 5 | Dead deps, leaks, `finish_reason` (P5–P7) | 20 min | Cheapest credibility per minute in the whole list. |
+| 6 | Dimensional model doc (#3) | 45 min | Reframes the classification agent as a conformed dimension. |
+| 7 | `gold.pipeline_health` (#7) | 45 min | Makes the run log a dashboard. |
+| 8 | HITL confidence gate (#5) | 10 min | Turns an existing convention into enforcement. |
+
+That is ~3.9 hours and it closes every 🔴 in the ledger except cross-source reconciliation,
+which cannot honestly be closed with one input file.
+
+---
+
+## The one thing I would change if I could change only one
+
+Build the eval harness (P2).
+
+Everything else on this list is an engineering gap with an obvious fix and a known cost.
+The eval harness is different in kind: without it, **every claim this project makes about
+its agents rests on a single unrepeated run.** "30 of 70 labels needed the model", "the
+data-quality agent was net negative", "v2 of the prompt is better" — all of those are
+currently observations, not measurements, and free-tier models are not deterministic.
+
+The project's central argument is that it is honest about where AI helped and where it
+did not. An eval harness is what turns that argument from a well-told story into a
+reproducible result — and this repo is three-quarters of the way there already, because
+the labelled data is sitting in `seeds/category_map.csv` waiting to be used.
