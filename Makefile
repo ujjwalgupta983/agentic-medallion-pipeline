@@ -17,3 +17,9 @@ down:
 
 clean:         ## down, and delete the volume
 	docker compose down -v
+
+agents:        ## re-run the classification agent (needs OPENROUTER_API_KEY)
+	uv run python -m pipeline.agents.run
+
+agents-dry:    ## the deterministic half only — no key, no network
+	uv run python -m pipeline.agents.run --dry-run

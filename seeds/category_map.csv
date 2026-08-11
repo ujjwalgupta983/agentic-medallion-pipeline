@@ -1,0 +1,40 @@
+raw_value,canonical,decided_by,tickets,confidence,reason
+Access Control,ACCESS_CONTROL,code,176,1.00,identity match on the canonical name
+Badge/Access,ACCESS_CONTROL,code,172,1.00,identity match on the canonical name
+CLEANING,CLEANING,code,170,1.00,identity match on the canonical name
+Cleaning,CLEANING,code,149,1.00,identity match on the canonical name
+ELECTRICAL,ELECTRICAL,code,138,1.00,identity match on the canonical name
+ELEVATOR,ELEVATOR,code,167,1.00,identity match on the canonical name
+Elec,ELECTRICAL,code,145,1.00,identity match on the canonical name
+Electrical,ELECTRICAL,code,130,1.00,identity match on the canonical name
+Electrical Systems,ELECTRICAL,code,155,1.00,identity match on the canonical name
+Elevator,ELEVATOR,code,151,1.00,identity match on the canonical name
+Fire Alarm,FIRE_SAFETY,code,183,1.00,identity match on the canonical name
+Fire Safety,FIRE_SAFETY,code,217,1.00,identity match on the canonical name
+Fire/Safety,FIRE_SAFETY,code,192,1.00,identity match on the canonical name
+General,GENERAL,code,150,1.00,identity match on the canonical name
+General Maintenance,GENERAL,code,171,1.00,identity match on the canonical name
+HVAC,HVAC,code,108,1.00,identity match on the canonical name
+HVAC System,HVAC,code,109,1.00,identity match on the canonical name
+IT/Network,IT_NETWORK,code,153,1.00,identity match on the canonical name
+Network,IT_NETWORK,code,155,1.00,identity match on the canonical name
+PLUMBING,PLUMBING,code,190,1.00,identity match on the canonical name
+Pest,PEST,code,278,1.00,identity match on the canonical name
+Pest Control,PEST,code,249,1.00,identity match on the canonical name
+Plumbing,PLUMBING,code,165,1.00,identity match on the canonical name
+Plumbing Issue,PLUMBING,code,202,1.00,identity match on the canonical name
+SECURITY,SECURITY,code,200,1.00,identity match on the canonical name
+Security,SECURITY,code,157,1.00,identity match on the canonical name
+Security Systems,SECURITY,code,157,1.00,identity match on the canonical name
+Water/Plumbing,PLUMBING,code,172,1.00,identity match on the canonical name
+cleaning,CLEANING,code,167,1.00,identity match on the canonical name
+electrical,ELECTRICAL,code,162,1.00,identity match on the canonical name
+elevator,ELEVATOR,code,150,1.00,identity match on the canonical name
+elevator/escalator,ELEVATOR,code,164,1.00,identity match on the canonical name
+fire safety,FIRE_SAFETY,code,212,1.00,identity match on the canonical name
+general maintenance,GENERAL,code,171,1.00,identity match on the canonical name
+hvac,HVAC,code,122,1.00,identity match on the canonical name
+network,IT_NETWORK,code,148,1.00,identity match on the canonical name
+pest control,PEST,code,256,1.00,identity match on the canonical name
+plumbing,PLUMBING,code,157,1.00,identity match on the canonical name
+security,SECURITY,code,179,1.00,identity match on the canonical name
