@@ -150,8 +150,14 @@ otherwise would be dishonest; refusing to build it would ignore a requirement.
 
 Both share one shape: **send Claude a summary or the distinct values — never the rows — against a
 fixed list it may not extend, and the output is a file a human reads before it's used.** Both run
-offline via `make agents`, at temperature 0, with a Pydantic model validating the reply. Output is
-committed to git, so git *is* the cache and the diff *is* the approval gate.
+offline via `make agents` on `claude-opus-5`, using `client.messages.parse()` with a Pydantic model
+so the reply is schema-validated before it can reach the pipeline. Output is committed to git, so
+git *is* the cache and the diff *is* the approval gate.
+
+> Note: `temperature`, `top_p` and `top_k` were **removed** on Claude Opus 5 and return a 400.
+> Determinism comes from `output_config={"effort": "low"}` and a tight prompt, not a sampling knob —
+> and the committed CSV means a re-run is a file read, not a model call, so run-to-run drift is
+> structurally impossible at pipeline time.
 
 ### Agent 1 — Data Quality
 
