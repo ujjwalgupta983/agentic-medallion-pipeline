@@ -18,7 +18,7 @@ reproducible, the command that reproduces it is included.
 | **Prompt engineering** | 4 / 5 | Versioned, externalised, closed enums, evidence requirements, escape hatches. No eval harness, so "v2 is better than v1" is unfalsifiable. |
 | **Cost and scale thinking** | 4 / 5 | The O(1)-in-rows profiler is a real idea, and it is measured, not asserted. Three concrete walls at 10M rows are unaddressed. |
 | **Tradeoff awareness** | 5 / 5 | Nearly every major decision carries a written flip condition. The refusal to merge 823 duplicates is the best thing in the repo. |
-| **Code quality** | 3.5 / 5 | Clean and heavily tested. Loses points for stale dependencies, no CI, no linter, two connection leaks, and comments that hard-code measurements. |
+| **Code quality** | 3.5 / 5 | Clean and heavily tested. Loses points for stale dependencies, no CI, no linter, three connection leaks, and comments that hard-code measurements. |
 
 **Overall: 26 / 30.** The AI-engineering judgment on display is well above the bar. The
 gaps are mostly *engineering hygiene* and one *correctness* hole, and all of them are
@@ -193,18 +193,40 @@ if payload["choices"][0].get("finish_reason") == "length":
     )
 ```
 
-### P6 — Two connection leaks
+### P6 — Three connection leaks, and a lock trap they feed
 
-**Severity: low.** `psycopg2`'s connection context manager commits or rolls back the
-transaction; it does **not** close the connection. Both agent entry points assume it does:
+**Severity: low today, medium once CI exists (P4).** `psycopg2`'s connection context
+manager commits or rolls back the transaction; it does **not** close the connection.
+Three sites assume it does:
 
 - `src/pipeline/agents/categories.py:266`
 - `src/pipeline/agents/profile.py:499`
+- `tests/test_quality_agent.py:600`
 
-Harmless in a CLI that exits immediately, a genuine leak the moment either is called from
-a long-lived process — which is precisely what "productionise the agents" would mean.
+Harmless in a CLI that exits immediately, a genuine leak the moment either agent is called
+from a long-lived process — which is precisely what "productionise the agents" would mean.
 
-**Fix.** `with contextlib.closing(db.connect()) as conn:`.
+The third site is the interesting one, because it combines with a second hazard.
+`tests/conftest.py` hands every integration test one **session-scoped** connection, and
+psycopg2 opens a transaction implicitly on first query. So the suite can hold a connection
+idle-in-transaction while a leaked second connection holds locks of its own. Today that is
+benign and verified so: the only cross-connection test takes `ACCESS SHARE` on `bronze`
+via a `SELECT`, which conflicts with nothing, and all 482 tests pass in ~24 s. The trap is
+latent, not live.
+
+It is also already mitigated rather than fixed. `config.DATABASE_URL` carries
+`options=-c lock_timeout=15s` (confirmed: `SHOW lock_timeout` → `15s` on a live
+connection), so the failure mode is a legible error after fifteen seconds rather than an
+indefinite hang. That was the right call — a hang in CI reads as an infrastructure
+problem and burns a job's full timeout — but it converts the symptom, it does not remove
+the cause. The first test that wants `ACCESS EXCLUSIVE` from a second connection while the
+session connection sits idle (silver's `TRUNCATE` is the obvious candidate) will fail with
+a lock timeout whose stack trace points at the wrong test.
+
+**Fix (~5 min).** `with contextlib.closing(db.connect()) as conn:` at all three sites, and
+either commit or roll back the session fixture between tests so it never idles inside a
+transaction. Worth doing *before* wiring up CI, not after — this is the most likely source
+of a flaky first pipeline.
 
 ### P7 — Two dependencies nothing imports
 
@@ -423,12 +445,13 @@ In this order, because this ordering maximises what a reviewer sees:
 |---|---|---|---|
 | 1 | Agent eval harness (P2) | 45 min | Converts prompt work from "careful-looking" to measured. Golden set already exists. |
 | 2 | Redelivery detection (P1) | 30 min | The only correctness hole. Wires up machinery already paid for. |
-| 3 | CI (P4) | 20 min | 482 tests that never run are 482 tests nobody trusts. |
-| 4 | `run_id` on rows (P3) | 20 min | Closes lineage end to end; one column. |
-| 5 | Dead deps, leaks, `finish_reason` (P5–P7) | 20 min | Cheapest credibility per minute in the whole list. |
-| 6 | Dimensional model doc (#3) | 45 min | Reframes the classification agent as a conformed dimension. |
-| 7 | `gold.pipeline_health` (#7) | 45 min | Makes the run log a dashboard. |
-| 8 | HITL confidence gate (#5) | 10 min | Turns an existing convention into enforcement. |
+| 3 | Connection leaks + session fixture (P6) | 5 min | Do this *before* CI, not after — likeliest source of a flaky first pipeline. |
+| 4 | CI (P4) | 20 min | 482 tests that never run are 482 tests nobody trusts. |
+| 5 | `run_id` on rows (P3) | 20 min | Closes lineage end to end; one column. |
+| 6 | Dead deps + `finish_reason` (P5, P7) | 15 min | Cheapest credibility per minute in the whole list. |
+| 7 | Dimensional model doc (#3) | 45 min | Reframes the classification agent as a conformed dimension. |
+| 8 | `gold.pipeline_health` (#7) | 45 min | Makes the run log a dashboard. |
+| 9 | HITL confidence gate (#5) | 10 min | Turns an existing convention into enforcement. |
 
 That is ~3.9 hours and it closes every 🔴 in the ledger except cross-source reconciliation,
 which cannot honestly be closed with one input file.
