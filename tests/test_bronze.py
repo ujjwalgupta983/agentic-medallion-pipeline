@@ -45,8 +45,17 @@ def test_header_mismatch_is_loud(tmp_path):
     """A changed header must fail fast, not silently shift every column."""
     bad = tmp_path / "bad.csv"
     bad.write_text("ticket_id,created_at\nTKT-1,2024-01-01\n")
-    with pytest.raises(ValueError, match="unexpected header"):
+    with pytest.raises(bronze.HeaderDriftError, match="header drift"):
         list(bronze.read_rows(bad))
+
+
+def test_bom_does_not_look_like_a_rename(tmp_path):
+    """A UTF-8 BOM would otherwise attach to the first column name and be
+    reported as `ticket_id` renamed — a confusing diagnosis for an encoding
+    detail. utf-8-sig strips it."""
+    f = tmp_path / "bom.csv"
+    f.write_bytes(b"\xef\xbb\xbf" + (",".join(SOURCE_COLUMNS) + "\n").encode())
+    assert list(bronze.read_rows(f)) == []  # header accepted, no data lines
 
 
 def test_wrong_field_count_is_skipped_not_padded(tmp_path):
@@ -156,6 +165,101 @@ def test_pandas_would_have_floated_the_sla_sentinel(tmp_path):
 
     ours = list(csv.reader(sample.open(newline="")))[1:]
     assert [r[1] for r in ours] == ["999", "24"]
+
+
+# --------------------------------------------------------------------------- #
+# Header drift
+#
+# The policy is: refuse every header change, and say precisely which one it was.
+# Refusing loses nothing — the CSV is untouched on disk and the fix is two lines.
+# Accepting a file we can't interpret can lose data permanently, because ingest
+# is ON CONFLICT DO NOTHING: a wrong value written at line 4,111 is never
+# corrected by a re-run. Delayed beats immortal.
+#
+# None of this can be tested against real data — there is one delivery — so
+# every case below is a synthetic fixture.
+# --------------------------------------------------------------------------- #
+
+E = SOURCE_COLUMNS
+
+
+def test_unchanged_header_is_not_drift():
+    assert bronze.classify_header_drift(E) is None
+
+
+@pytest.mark.parametrize(
+    "kind, header",
+    [
+        ("appended", E + ("tenant_id",)),
+        ("inserted", E[:4] + ("region",) + E[4:]),
+        ("removed", tuple(c for c in E if c != "sla_hours")),
+        ("reordered", (E[1], E[0]) + E[2:]),
+        ("renamed?", tuple("cost_usd" if c == "cost" else c for c in E)),
+        ("mixed", ("a", "b", "c")),
+        ("duplicate", E + ("cost",)),
+    ],
+)
+def test_each_drift_class_is_named_correctly(kind, header):
+    drift = bronze.classify_header_drift(header)
+    assert drift is not None, f"{kind} was not detected"
+    assert drift.kind == kind
+
+
+def test_duplicate_column_is_checked_before_anything_else():
+    """The case a set-based classifier gets wrong, and the reason the duplicate
+    check runs first.
+
+    `SOURCE_COLUMNS + ('cost',)` has an identical column *set* to the contract,
+    so any set-equality test calls it 'reordered' — naming the wrong drift and
+    prescribing the wrong fix. It is actually a 14th column reusing a name.
+    """
+    drift = bronze.classify_header_drift(E + ("cost",))
+    assert drift.kind == "duplicate"
+    assert "cost" in drift.detail
+    assert drift.kind != "reordered"
+
+
+def test_reorder_is_refused_even_though_the_column_set_is_identical():
+    """The most dangerous drift, because it looks the most innocent. Same 13
+    names, so nothing is missing — but a positional load would write `created_at`
+    values into `ticket_id` for all 10,280 rows, and Postgres would accept every
+    one without an error."""
+    drift = bronze.classify_header_drift((E[1], E[0]) + E[2:])
+    assert drift.kind == "reordered"
+
+
+def test_removed_column_is_not_padded():
+    """Padding a missing column with NULLs would manufacture 10,280 rows saying
+    'not recorded' when the truth is 'not delivered' — the exact conflation this
+    project refuses everywhere else."""
+    drift = bronze.classify_header_drift(tuple(c for c in E if c != "sla_hours"))
+    assert drift.kind == "removed"
+    assert "NOT padded" in drift.remedy
+
+
+def test_every_drift_carries_an_actionable_remedy():
+    """A diagnosis nobody can act on is just a nicer error message."""
+    for header in [
+        E + ("x",),
+        E[:4] + ("x",) + E[4:],
+        tuple(c for c in E if c != "cost"),
+        (E[1], E[0]) + E[2:],
+        E + ("cost",),
+    ]:
+        drift = bronze.classify_header_drift(header)
+        assert drift.remedy.strip(), f"{drift.kind} has no remedy"
+        assert len(drift.detail) > 20
+
+
+def test_drift_error_names_the_file_and_says_nothing_was_written(tmp_path):
+    f = tmp_path / "widened.csv"
+    f.write_text(",".join(E + ("tenant_id",)) + "\n")
+    with pytest.raises(bronze.HeaderDriftError) as exc:
+        list(bronze.read_rows(f))
+    msg = str(exc.value)
+    assert "widened.csv" in msg
+    assert "nothing was written" in msg
+    assert exc.value.drift.kind == "appended"
 
 
 # --------------------------------------------------------------------------- #

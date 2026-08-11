@@ -22,6 +22,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import logging
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +41,23 @@ log = logging.getLogger(__name__)
 _HASH_SEP = "\x1f"
 
 
+class HeaderDriftError(ValueError):
+    """The file's shape changed. Raised before a single data line is read.
+
+    Subclasses ValueError so existing `except ValueError` handling still works,
+    but carries the structured diagnosis so a caller — or a future drift monitor —
+    can branch on `.drift.kind` rather than parsing a message.
+    """
+
+    def __init__(self, filename: str, drift: HeaderDrift) -> None:
+        self.drift = drift
+        super().__init__(
+            f"header drift in {filename} — refusing to load.\n"
+            f"  {drift}\n"
+            f"  nothing was written; the file is unchanged on disk."
+        )
+
+
 @dataclass(frozen=True)
 class BronzeRow:
     """One source line, with its lineage. Values are untouched strings."""
@@ -47,6 +65,111 @@ class BronzeRow:
     source_row: int
     values: tuple[str, ...]
     row_hash: str
+
+
+@dataclass(frozen=True)
+class HeaderDrift:
+    """A diagnosed difference between the file's header and the contract."""
+
+    kind: str  # duplicate | appended | inserted | removed | reordered | renamed | mixed
+    detail: str
+    remedy: str
+
+    def __str__(self) -> str:
+        return f"{self.kind}: {self.detail}\n  fix: {self.remedy}"
+
+
+def classify_header_drift(header: tuple[str, ...]) -> HeaderDrift | None:
+    """Name what changed about the header, or None if it matches the contract.
+
+    Pure set arithmetic — no I/O, so it is cheap to test against fixtures for
+    drift we have never actually received.
+
+    Every outcome except None is fatal. That is deliberate, and the reasoning is
+    worth stating because it looks harsh on the benign case:
+
+    The INSERT is positional and every column is TEXT, so a reordered header
+    writes `cost` into `sla_hours` for all 10,280 rows and Postgres raises on
+    none of them. Refusing the file loses nothing — the CSV is untouched on disk
+    and the fix is two lines. Accepting a file we cannot interpret can lose data
+    *permanently*: ingest is ON CONFLICT DO NOTHING, so a wrong value written at
+    line 4,111 is never corrected by a re-run.
+
+    So the asymmetry is not "stop vs continue", it is "delayed vs immortal".
+    """
+    expected = SOURCE_COLUMNS
+
+    # Checked FIRST, and the ordering matters. A header carrying the 13 known
+    # names plus a second column also called 'cost' has an identical *set*, so
+    # every set-based test below would call it "reordered" — naming the wrong
+    # drift and prescribing the wrong fix.
+    dupes = sorted(n for n, count in Counter(header).items() if count > 1)
+    if dupes:
+        return HeaderDrift(
+            "duplicate",
+            f"the header contains {dupes} more than once ({len(header)} fields total)",
+            "the source is emitting a repeated column name; a positional load "
+            "cannot tell the copies apart — fix it upstream",
+        )
+
+    if header == expected:
+        return None
+
+    missing = [c for c in expected if c not in header]
+    extra = [c for c in header if c not in expected]
+
+    if not missing and not extra:
+        return HeaderDrift(
+            "reordered",
+            f"the same {len(expected)} columns, in a different order\n"
+            f"  expected: {list(expected)}\n  found:    {list(header)}",
+            "reorder the file back, or change SOURCE_COLUMNS to the new order "
+            "(note: that changes every row_hash, so it is a new baseline)",
+        )
+
+    if extra and not missing:
+        if header[: len(expected)] == expected:
+            return HeaderDrift(
+                "appended",
+                f"{extra} added after the known columns; existing positions unchanged",
+                f"add {extra} to SOURCE_COLUMNS, then:\n"
+                f"       ALTER TABLE bronze.raw_tickets\n"
+                f"         {', '.join(f'ADD COLUMN {c} TEXT' for c in extra)};",
+            )
+        return HeaderDrift(
+            "inserted",
+            f"{extra} inserted before the end — every column after the first "
+            f"insertion point has shifted position",
+            "the shift means positional loading would misfile values; align "
+            "SOURCE_COLUMNS to the new order and ALTER the table to match",
+        )
+
+    if missing and not extra:
+        return HeaderDrift(
+            "removed",
+            f"{missing} no longer present",
+            "remove from SOURCE_COLUMNS and drop the column, or restore it "
+            "upstream. It is NOT padded with NULLs: 10,280 rows saying 'not "
+            "recorded' when the truth is 'not delivered' would be fabrication",
+        )
+
+    if len(missing) == 1 and len(extra) == 1:
+        return HeaderDrift(
+            "renamed?",
+            f"{missing[0]!r} is gone and {extra[0]!r} is new — possibly a rename, "
+            f"but a rename is byte-identical to a removal plus an append, so only "
+            f"a human knows whether they are the same measure",
+            f"if they are the same field, rename {missing[0]} -> {extra[0]} in "
+            f"SOURCE_COLUMNS and ALTER TABLE ... RENAME COLUMN. If not, treat as "
+            f"a removal plus an append",
+        )
+
+    return HeaderDrift(
+        "mixed",
+        f"missing {missing} and unexpected {extra}",
+        "the file shape has changed substantially; reconcile SOURCE_COLUMNS "
+        "against the source system before loading",
+    )
 
 
 @dataclass
@@ -89,15 +212,16 @@ def read_rows(path: Path | None = None) -> Iterator[BronzeRow]:
     path = path or DATA_FILE
     n_cols = len(SOURCE_COLUMNS)
 
-    with path.open(newline="", encoding="utf-8") as fh:
+    # utf-8-sig, not utf-8: a BOM would otherwise ride along on the first header
+    # name, turning 'ticket_id' into '﻿ticket_id' and reporting a rename
+    # that never happened. Costs nothing when there is no BOM.
+    with path.open(newline="", encoding="utf-8-sig") as fh:
         reader = csv.reader(fh)
-        header = next(reader)
-        if tuple(h.strip() for h in header) != SOURCE_COLUMNS:
-            raise ValueError(
-                f"unexpected header in {path.name}\n"
-                f"  expected: {SOURCE_COLUMNS}\n"
-                f"  found:    {tuple(header)}"
-            )
+        header = tuple(h.strip() for h in next(reader))
+
+        drift = classify_header_drift(header)
+        if drift is not None:
+            raise HeaderDriftError(path.name, drift)
 
         for line_no, raw in enumerate(reader, start=1):
             if len(raw) != n_cols:
