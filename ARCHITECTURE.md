@@ -1,592 +1,364 @@
-# Architecture — AI-Assisted Medallion Pipeline
+# Architecture
 
-**Status:** design, for review. Nothing here is built yet.
-
-> **Thesis.** Every contested field lands in silver as a typed value *plus* a reason code.
-> Silver preserves bronze's grain exactly — 10,280 rows, always — so a row is never destroyed
-> to fix a field. Both LLM agents run **offline**, producing committed seed data, so the
-> pipeline itself makes zero network calls. And the most valuable thing this project ships is
-> a measurement proving that the dataset's most seductive signal is noise.
-
-Every number below was verified directly against `raw_tickets.csv`. Where a figure is a
-judgement call rather than a measurement, it says so.
+Three layers, one cleaning file, two agents. Every number below was measured against
+`raw_tickets.csv`, not estimated.
 
 ---
 
-## 1. Data flow
+## 1. How to run it
+
+```bash
+docker compose up -d     # Postgres
+make run                 # bronze -> silver -> gold, about 5 seconds
+make test                # unit tests on the cleaning rules
+make agents              # optional: re-runs the two LLM agents, needs an API key
+```
+
+`make run` makes **no network calls and needs no API key**. The agents run separately and write
+files that are committed to git, so anyone can clone this and get identical results for free.
+
+---
+
+## 2. The picture
 
 ```mermaid
 flowchart TD
-  CSV["data/raw_tickets.csv<br/>10280 rows and 13 columns"]
+  CSV["raw_tickets.csv<br/>10280 rows and 13 columns"]
+  BRONZE["bronze.raw_tickets<br/>all text and append only<br/>plus 4 lineage columns"]
+  TRANSFORM["transform.py<br/>pure functions and no database<br/>dates and sentinels and notes"]
+  SILVER["silver.tickets<br/>10280 rows always<br/>17 typed columns and quality_flags"]
+  DUP["analysis/duplicates.py<br/>tests all 823 duplicate claims<br/>they corroborate below random chance"]
+  G1["gold.ops_scorecard<br/>publishes disagreement_rate"]
+  G2["gold.sla_performance<br/>publishes measurable_pct"]
+  G3["gold.cost_by_building<br/>publishes cost_coverage_pct"]
+  LOG["public.pipeline_runs<br/>one row per stage per run"]
 
-  subgraph bronze["BRONZE - what arrived"]
-    BR["bronze.raw_tickets<br/>13 TEXT columns verbatim<br/>append only and never truncated"]
-    LIN["lineage stamped at landing<br/>_source_file and _source_row_num<br/>_ingested_at and _batch_id and _row_hash<br/>PK is file plus row_num<br/>hash is indexed NOT unique"]
-    BATCH["bronze.ingest_batches<br/>file sha256 and row counts"]
+  subgraph agents["AGENTS - run offline so the pipeline needs no api key"]
+    A1["Agent 1 data quality<br/>5KB profile in and rules out"]
+    A2["Agent 2 classification<br/>115 category strings to 12"]
+    FILES["reviewed output committed to git<br/>category_map.csv and dq_rules.json"]
   end
 
-  subgraph offline["AGENTS - run OFFLINE via make agents"]
-    PROF["agents/profile.py<br/>deterministic value shape histogram<br/>about 5KB out regardless of row count"]
-    AGB["Agent B - Data Quality<br/>rules with why_it_matters<br/>proposed NEVER executed"]
-    AGC["Agent C - Classification<br/>115 distinct categories to 12 canonical"]
-    SEED["seeds committed to git<br/>ref_category.csv with map_version<br/>make run needs NO api key"]
-  end
-
-  subgraph silver["SILVER - what it means"]
-    NOTES["notes_templates.py<br/>37 templates cover 100 pct of notes<br/>closed vocabulary NOT free text"]
-    SIL["silver.tickets<br/>EXACTLY 10280 rows always<br/>typed value plus reason code per field<br/>quality_flags TEXT array"]
-    DUPC["dupcheck.py corroborates 823 claims<br/>against a random pair baseline<br/>MERGES NOTHING"]
-    VIEW["silver.tickets_clean VIEW<br/>where record_class is production"]
-  end
-
-  subgraph gold["GOLD - what the business asks"]
-    G1["mv_ops_scorecard<br/>publishes disagreement_rate"]
-    G2["mv_sla_performance<br/>publishes measurable_pct"]
-    G3["mv_cost_by_building<br/>publishes cost_coverage_pct"]
-  end
-
-  META["meta.pipeline_runs and meta.dq_checks<br/>meta.agent_calls and meta.column_tags<br/>grain check - silver rows MUST equal bronze rows"]
-
-  CSV -->|"csv.DictReader and cast nothing"| BR
-  BR --> LIN
-  BR --> BATCH
-  BR -->|"profile only and never raw rows"| PROF
-  PROF --> AGB
-  PROF --> AGC
-  AGB -->|"human approves in meta.agent_proposals"| SEED
-  AGC -->|"human reviews a 115 row CSV"| SEED
-  SEED -->|"lookup join and zero LLM calls at runtime"| SIL
-  BR -->|"rules.py transforms row by row"| SIL
-  NOTES -->|"resolution evidence ladder"| SIL
-  BR --> DUPC
-  DUPC -->|"flag only and publish the null result"| SIL
-  SIL -->|"about 25 test artifact rows excluded"| VIEW
-  VIEW --> G1
-  VIEW --> G2
-  VIEW --> G3
-  SIL -->|"row counts and flag counts"| META
-  DUPC -->|"corroboration verdict stored permanently"| META
-  G2 --> META
+  CSV -->|"nothing cast and nothing trimmed"| BRONZE
+  BRONZE --> TRANSFORM
+  TRANSFORM -->|"bad field is blanked and flagged<br/>the row always survives"| SILVER
+  BRONZE -->|"profile only and never raw rows"| A1
+  BRONZE -->|"distinct values only"| A2
+  A1 -->|"proposed and never executed"| FILES
+  A2 --> FILES
+  FILES -->|"category map read as a dict"| TRANSFORM
+  BRONZE --> DUP
+  DUP -->|"verdict is one flag and zero merges"| SILVER
+  SILVER -->|"where not is_test_row"| G1
+  SILVER --> G2
+  SILVER --> G3
+  SILVER --> LOG
 ```
 
-## 2. Code structure
+### The six ideas behind it
 
-```mermaid
-flowchart LR
-  RUN["pipeline/run.py<br/>the single entrypoint and the DAG<br/>zero network calls"]
-  DB["pipeline/db.py<br/>about 50 lines<br/>connection and run_stage logging"]
-  SQLD["sql/001 to 004<br/>idempotent CREATE IF NOT EXISTS"]
-  BRZ["pipeline/bronze.py<br/>csv.DictReader stream<br/>never pandas"]
-  RULES["pipeline/rules.py<br/>pure functions with unit tests<br/>dates and sentinels and swap repair"]
-  NOTES["pipeline/notes.py<br/>37 template lookup<br/>drives resolution_state"]
-  DUPM["pipeline/dupcheck.py<br/>corroboration vs random baseline<br/>about 40 lines"]
-  SILV["pipeline/silver.py<br/>stage table then TRUNCATE and INSERT<br/>asserts the grain invariant"]
-  GOLD["pipeline/gold.py<br/>plain REFRESH MATERIALIZED VIEW"]
+1. **Three layers.** Bronze = what arrived. Silver = what it means. Gold = what the business asks.
+2. **Bronze is append-only text.** Nothing parsed, nothing trimmed, so `''` stays distinct from
+   `'N/A'`. Re-running inserts nothing.
+3. **Silver keeps every row.** A bad field is blanked and named in `quality_flags`; the row
+   survives. Silver row count must equal bronze row count — asserted on every run.
+4. **`is_resolved` comes from the notes, not the status.** They disagree on 43.8% of rows.
+5. **Every gold view publishes its own denominator.** A number never appears without the share of
+   tickets it actually covers.
+6. **Agents run offline and write files that git reviews.** The pipeline never calls an API.
 
-  LLM["agents/llm.py<br/>cache keyed on prompt_version<br/>plus token and USD ledger"]
-  PROF["agents/profile.py<br/>deterministic profiler"]
-  DQA["agents/dq_agent.py<br/>Agent B"]
-  CLS["agents/classify_agent.py<br/>Agent C"]
-  EVAL["agents/eval.py<br/>free eval set of 6947 rows<br/>building repeated in description"]
-  REJD["agents/rejected/priority_llm.py<br/>measured negative result<br/>kept as evidence"]
-  SEEDS["seeds/ref_category.csv<br/>ref_priority.csv hand written<br/>committed to git"]
-
-  SB["schema bronze"]
-  SS["schema silver"]
-  SG["schema gold"]
-  SM["schema meta"]
-
-  RUN --> SQLD
-  RUN --> BRZ
-  RUN --> SILV
-  RUN --> GOLD
-  RUN --> DB
-  BRZ --> DB
-  SILV --> RULES
-  SILV --> NOTES
-  SILV --> DUPM
-  SILV --> SEEDS
-  SILV --> DB
-  GOLD --> DB
-  PROF --> DQA
-  PROF --> CLS
-  DQA --> LLM
-  CLS --> LLM
-  EVAL --> LLM
-  REJD --> LLM
-  CLS -->|"writes for human review"| SEEDS
-  DQA -->|"proposed not executed"| SM
-  BRZ --> SB
-  SILV --> SS
-  GOLD --> SG
-  DB --> SM
-  LLM --> SM
-```
+That's the whole design. Everything below is detail.
 
 ---
 
-## 3. Storage layout
+## 3. What's broken, and what we do about it
 
-Four Postgres schemas in one database. **Schemas rather than table prefixes**, for a reason
-that fits in one sentence: Postgres `GRANT`s are per-schema, so `GRANT USAGE ON SCHEMA gold`
-hands an analyst the business tables and makes the messy layers physically unreadable.
+| # | Problem | Rows | What we do | Why |
+|---|---|---:|---|---|
+| 1 | Dates in 7 formats, plus raw Unix epochs | 501 epochs in `created_at` | Explicit format list + epoch branch. Garbage → NULL + `date_unparseable` | Parses 10,250 of 10,280. The 4 unparsed values are `00/00/0000`, `TBD`, `asap`, `not a date` — genuinely not dates |
+| 2 | **The pandas version trap** | all | Pin Python 3.12 + pandas ≥2.2 with `uv`, **and assert ≥10,200 parsed** | On the installed pandas 1.3.3, `format='mixed'` parses **0 of 10,280 and raises nothing**. A pin states intent; the assertion enforces it |
+| 3 | `resolved_at` earlier than `created_at` | 1,866 of 5,319 (35.1%) | Keep the row and both timestamps, NULL the duration, flag `negative_duration`. **Never swap** | 35% is far too high for typos. Some are our own parse artifacts — swapping would launder a parse bug into data that looks clean |
+| 4 | Slash-dates where both parts ≤ 12 | 957 in `created_at` (1,428 both cols) | Parse month-first, flag `date_ambiguous`, keep them | Not a coin flip: 1,450 are *provably* month-first and **zero** provably day-first, and the file carries AM/PM stamps |
+| 5 | `status` contradicted by the notes | 4,505 (43.8%) | Keep raw `status` **and** derive `is_resolved` from notes. Publish both in gold | A field wrong on 44% of rows is a rumour. The gap is the most actionable finding here |
+| 6 | `"Duplicate of ticket #N"` claims | 823 | **Flag, merge nothing.** Ship `analysis/duplicates.py` | They corroborate *below* random chance — see §4 |
+| 7 | `sla_hours` = 999 / 0 / −1 | 557 / 484 / 9 | All → NULL + `sla_sentinel`. `CHECK sla_hours IN (4,8,24,48,72)` | Naive mean is 104.0h vs a clean 31.2h. All 557 are trivially "compliant" against a 999-hour target |
+| 8 | `cost` with `$`, negatives, zeros | 993 / 195 / 295 | Strip `$` and commas, NULL negatives, **keep 0**. `CHECK cost_usd >= 0` | Negative cost is *impossible* here, so it's a code. Zero cost is merely *surprising* — an in-house fix |
+| 9 | 115 category variants for ~12 concepts | 115 | Agent 2 writes a reviewed map | No rule tells you `Vertical Transport` means elevators |
+| 10 | A whole description in the `category` column | 46 | `len(category) > 28 AND len(description) <= 19` → swap | Fires on exactly 46, misses zero. Written *before* calling the agent |
+| 11 | 22 priority variants for 5 concepts | 22 | **A Python dict. No LLM.** | Instant, free, deterministic, and structurally unable to return an out-of-enum value |
+| 12 | Test rows: `DELETE ME`, `test building` | ~21 | `is_test_row = TRUE`, excluded by gold, never deleted | Every exclusion stays a `COUNT` |
 
-| Schema | Holds | Rule |
-|---|---|---|
-| `bronze` | what arrived | append-only, every column `TEXT`, nothing ever cast or trimmed |
-| `silver` | what it means | typed, **same grain as bronze** — 10,280 rows, asserted |
-| `gold` | what the business asks | three materialized views, each publishing its own denominator |
-| `meta` | facts *about* the pipeline | kept outside the medallion so nobody joins telemetry into a business query |
-
-Three naming rules: bronze tables are `raw_*`; underscore-prefixed columns are lineage and are
-never business data; gold objects are `mv_*`, so "how is gold idempotent" answers itself.
-
-**Bronze.** `raw_tickets` holds the 13 source columns as `TEXT`, with `''` preserved as
-distinct from `'N/A'` and `'NULL'` — three policy decisions depend on that distinction. Lineage:
-`_source_file`, `_source_row_num`, `_ingested_at`, `_batch_id`, `_row_hash`.
-**Primary key is `(_source_file, _source_row_num)`**, the natural key; the hash carries a
-*non-unique* index. Putting the hash in the PK would silently break drift detection — an edited
-row redelivered at the same row number would insert as new instead of conflicting.
-
-**Silver.** `tickets` pairs every contested field with its reason:
-`cost_usd` + `cost_status`, `sla_hours` + `sla_policy`, `created_at` + `created_at_raw` +
-`created_at_format` + `created_at_ambiguous`. Plus `resolution_state`, `resolution_evidence`,
-`status_conflict`, `category_canonical`, `building_canonical`, `quality_flags TEXT[]` (GIN-indexed),
-and the lineage columns carried through from bronze.
-`tickets_clean` is a **view** — `WHERE record_class = 'production'` — and it is the only thing
-gold reads. One table plus one view rather than a table/quarantine split, because *"nothing was
-deleted, one column decides what counts"* is defensible in eight words and makes every exclusion
-a `COUNT`.
+**Silver is 17 columns.** One `quality_flags` column carries the reasons, using a closed vocabulary
+of 8 names.
 
 ---
 
-## 4. The seven policy decisions
+## 4. The four decisions someone will argue with
 
-These are the judgement calls the data forces. Each has a defensible answer, not a correct one.
+### The 823 duplicates are fake, and we prove it
 
-### 4.1 What does "resolved" mean?
+Every one of the 823 `"Duplicate of ticket #N"` pointers resolves to a real ticket ID. That looks
+like strong evidence. It isn't — resolvability only proves the generator picked a valid number.
 
-`status` disagrees with `resolution_notes` on **5,896 of 10,280 rows**, and **3,224** rows carry
-explicit completion language while sitting in an open status. A field contradicted on 57% of rows
-is not a field, it's a rumour.
-
-The key discovery: **`resolution_notes` is not free text.** Normalising digits and weekday names
-collapses all 8,705 non-blank notes to **37 templates**, with the top 8 covering 73%:
-
-| Rows | Template |
-|---:|---|
-| 830 | `Temporary fix applied. Permanent repair scheduled.` |
-| 823 | `Duplicate of ticket ##. Closing.` |
-| 821 | `fixed` |
-| 799 | `Vendor called. Scheduled for <DAY>.` |
-| 792 | `Parts on order. ETA # business days.` |
-| 783 | `Issue could not be reproduced. Monitoring.` |
-| 768 | `Completed. Took #.# hours on site.` |
-| 755 | `done` |
-
-So we **map the 37 templates exhaustively** rather than running regexes over prose. Each template
-is assigned an outcome once, by hand, and the mapping is a reviewable CSV.
-
-Precedence ladder, recording which rung fired in `resolution_evidence`:
-
-1. `DUPLICATE_CLAIM` — the 823 "Duplicate of #N. Closing." rows get their own rung **above**
-   completion language. *(This rung exists because of a bug the review caught: every one of those
-   823 notes ends in "Closing.", which a completion regex matches. Without this rung, the design
-   that carefully refuses to merge duplicates would silently mark all 823 resolved.)*
-2. `notes_negative` — template maps to not-done (e.g. "could not be reproduced", 783 rows).
-   **Overrides a status of Resolved.**
-3. `notes_positive` — template maps to done.
-4. `timestamp` — `resolved_at` parses and is ≥ `created_at`.
-5. `status_only` — `status_raw` ∈ (Resolved, Closed).
-6. `none` → open.
-
-`status_conflict` is set wherever `status_raw` disagrees. Gold publishes `resolved_by_status` and
-`resolved_by_evidence` **side by side with a disagreement rate** — that 57% gap is the most
-actionable finding in the dataset, and collapsing it into one clean number would suppress the
-pipeline's most valuable output. The correct business response is *go fix the ticketing system*,
-and no single number would ever trigger that conversation.
-
-**Rejected:** trusting `status` (understates throughput by ~a third); dropping conflicted rows
-(deletes 57% of the data to avoid a judgement call); 2-of-3 voting (you cannot call `status` a
-rumour and then give it a co-equal vote); asking an LLM per row (10,280 non-deterministic calls to
-re-derive what a lookup table computes exactly).
-
-### 4.2 The 1,866 rows where `resolved_at` < `created_at`
-
-**Keep the row. Keep both raw strings and both parsed timestamps. Set `resolution_hours = NULL`.
-Flag `negative_duration`. Do not drop, and — critically — do not swap.**
-
-With the full format ladder, 5,319 rows have both dates parsed and 1,866 (**35.1%**) are inverted.
-Far too high for typos; it's systematic, and we cannot tell *which* of the two timestamps is wrong.
-The row still counts in every volume, cost and category aggregate; it's excluded only from duration
-metrics, and every view touching duration prints its shrunken denominator.
-
-**Not swapping is the important half.** An unknown fraction of these inversions are our own parsing
-artifacts from ambiguous slash-dates, so swapping would launder a parse bug into fabricated data
-that looks clean and is unrecoverable.
-
-**Rejected:** swapping (fabricates 1,866 plausible durations that flow into SLA compliance
-indistinguishably from real ones, and flatters the numbers in exactly the direction someone would
-want); deleting (removes 18% of tickets from spend counts to fix a defect that only affects
-duration, and biases the survivors toward fast tickets *invisibly*); clamping to zero (a fabricated
-zero is indistinguishable from a genuinely instant fix).
-
-### 4.3 The 1,428 ambiguous slash-dates
-
-**Parse all slash-dates as US month-first, flag `*_ambiguous = TRUE`, keep them in every metric.**
-
-This is maximum-likelihood backed by in-file evidence, not a coin flip. Within this same file:
-
-- **2,182** slash-dates are *provably* month-first (a value > 12 in the second position)
-- **0** are provably day-first
-- the file also carries 12-hour stamps like `02/14/2025 08:16 AM`, a US convention
-
-One file, one producer, one locale. The flag makes the assumption queryable rather than buried:
-anyone for whom the exact date is load-bearing writes `WHERE NOT created_at_ambiguous` and loses
-14% of rows knowingly, instead of trusting them silently.
-
-**Rejected:** nulling them "to be safe" (discards usable rows over an assumption the corpus already
-resolves 2,182 to 0; untracked safe-nulls are bias with better PR); dual parse or date ranges
-(doubles the temporal schema for a minority of rows); asking an LLM (it has strictly *less*
-information than our frequency count and would confabulate a confident answer to a coin flip).
-
-### 4.4 The 823 "Duplicate of ticket #N" claims — **measure first, then merge nothing**
-
-This is the dataset's central trap and the single most valuable thing this project ships.
-
-The seductive reasoning is: *all 823 pointers resolve to real ticket IDs, therefore the claims are
-authoritative.* But resolvability only proves the generator picked a valid ID. **We ran the test:**
+We tested the claimed pairs against random pairs:
 
 | Signal | Claimed pairs | Random baseline |
 |---|---:|---:|
 | Same building | 6.80% | 5.91% |
 | Same category | **1.09%** | **1.61%** |
-| Mean description Jaccard | **0.0312** | **0.0342** |
+| Description similarity | **0.0312** | **0.0342** |
 | Identical description | 1 of 823 | — |
 
-Two independent signals land **below random chance**. That is not a weak signal — it is the absence
-of one. The pointers are random earlier ticket IDs wearing a convincing sentence.
+Two independent signals land **below chance**. That's not a weak signal — it's the absence of one.
+Merging them would silently delete ~8% of the dataset by folding an A/C complaint into a
+badge-reader ticket. So we flag and merge nothing.
 
-So: parse the claim into `dup_claim_target`, flag all 823 as `unverified_dup_claim`, write the
-corroboration statistics permanently into `meta.dq_checks`, and **keep all 10,280 rows in both
-silver and gold**. The refusal ships as a runnable script so a reviewer can reproduce it in one
-command.
+*Rejected: embeddings or fuzzy matching.* Not a taste call — a measurement. Only 1 of 823 pairs
+shares a description, while 209 unrelated rows share a single description template, so similarity
+search would return thousands of false positives and miss essentially every claimed pair.
 
-Acting on the claims would silently delete ~8% of the dataset from every volume and cost metric by
-merging unrelated tickets — an A/C complaint folded into a badge-reader ticket — and it would go
-undetected, because the evidence disappears along with the rows.
+### "Resolved" means what the notes say, not what the status says
 
-**Rejected:** merging (looks like sophisticated free-text dedup in a README, destroys 823 real
-tickets); transitive chain resolution (careful engineering aimed at noise); embeddings or MinHash
-(measured as actively harmful — only 1 of 823 declared pairs shares a description, while 209 rows
-share a *single* description template, so similarity search would return thousands of false
-positives while missing essentially every claimed pair).
+`resolution_notes` turned out **not to be free text** — it collapses to 37 templates covering 100%
+of rows. So three ordered regexes classify all 8,705 non-blank notes with **zero fallthrough**:
+823 duplicate, 3,204 not-done, 4,678 done.
 
-### 4.5 Sentinel numerics
+**Order is load-bearing.** Every one of the 823 duplicate notes ends in `"Closing."` — so if the
+duplicate rung isn't first, all 823 get marked resolved.
 
-**One rule decides all six cases: demotion requires *impossibility*, not merely unusualness.**
+Gold publishes `resolved_by_status` and `resolved_by_evidence` side by side with a disagreement
+rate. Collapsing them into one clean number would suppress the finding. The right business response
+is *go fix the ticketing system*, and no single number triggers that conversation.
 
-`sla_hours` — verified domain is {4, 8, 24, 48, 72}:
+### Impossible durations are flagged, never repaired
 
-| Value | Rows | → | `sla_policy` |
-|---|---:|---|---|
-| 999 | 557 | NULL | `NO_SLA` |
-| 0 | 484 | NULL | `UNSET` |
-| −1 | 9 | NULL | `INVALID` |
-| blank/`N/A`/`NULL` | ~3,086 | NULL | `MISSING` |
+1,866 rows resolve before they were created. We can't tell *which* timestamp is wrong, so we blank
+the derived duration and keep both raw facts. Swapping would fabricate 1,866 plausible durations
+that flow into SLA compliance indistinguishably from real ones — and flatter the numbers in exactly
+the direction someone would want.
 
-This is the highest-impact numeric call in the build, and we have the arithmetic: the naive mean
-over all numeric `sla_hours` is **104.0 hours**; over the clean domain it is **31.2 hours**. All
-557 tickets are trivially compliant against a 999-hour target. They have no SLA — they must leave
-the denominator, not sit in it. `sla_met` is a **nullable** boolean: unknown is not the same as
-breached.
+### The row hash finds zero duplicates, and we say so
 
-`cost` — strip `$` and commas first (**993 rows**, ~10% of the file recovered for two lines of
-code), then: −1 (192) and −999 (3) → NULL, `NEGATIVE_SENTINEL`; **0 (295) → kept as a real zero**,
-`ZERO_VALID`; `N/A`/`TBD`/`error`/`NULL`/blank → NULL with the reason recorded verbatim, so `TBD`
-stays distinguishable from `N/A`.
-
-Why zero survives but −1 doesn't: a negative cost is **impossible** here (there is no refund
-column), so it's a code. A zero cost is merely **surprising** — an in-house fix by "Joe (in-house)"
-plausibly costs nothing. On an open ticket, "cost not yet known" is the correct state, not an error.
-
-**Rejected:** winsorising (treats a categorical code as a numeric extreme and would invent money on
-cost's legitimate long tail); median-imputing cost (fabricates ~35% of a financial column a budget
-owner will act on); filtering 999 per query (works until one person forgets, and someone always
-forgets — the fix belongs in silver, once); defaulting `sla_met = false` where the target is unknown
-(converts ignorance into an accusation of breach).
-
-### 4.6 Test-data leakage — flag and exclude, never delete
-
-`record_class = 'test_artifact'` for: `category = 'DELETE ME'` (5), `building` containing "test" (5),
-`submitted_by = 'test'` (11), and 4 rows with junk IDs whose descriptions are literally
-`IGNORE THIS ROW` and `.`. Roughly **25 rows** after overlap. They stay in bronze forever, stay in
-silver fully typed, and are excluded from gold by the view.
-
-Two distinctions carry the weight here:
-
-- `submitted_by` of `admin` (7) and `system` (5) are **kept**, tagged `submitted_by_type = 'system'`.
-  Automated ticket creation is a real business event, not pollution. A blanket "suspicious usernames
-  are test data" rule would have discarded 12 legitimate tickets.
-- The **22 sentinel `ticket_id` rows are not test artifacts** — they are real tickets with a broken
-  key. They get a surrogate `ticket_sk`, `ticket_id_valid = FALSE`, and stay in production.
-
-Separately, the **46 column-swapped rows** are a different defect in the same column, repaired
-deterministically: `len(category) > 28 AND len(description) <= 19` → swap, set
-`category_source = 'swap_repair'`. Verified: this fires on exactly 46 rows and misses zero — every
-one has a real category token sitting in the description slot (`Elec`, `Pest`, `CLEANING`, `Lift`,
-`Fire Safety`).
-
-`building` also needs canonicalising, since it's a grouping key in two of three marts:
-`???` (10), `unknown` (9), `''` (6) all collapse to a single `UNKNOWN` bucket, with `building_raw`
-retained.
-
-### 4.7 The row hash finds zero duplicates. Now what?
-
-**Build it exactly as specified, measure it, publish the zero, and reposition it honestly.**
-
-`_row_hash` = sha256 over the 13 raw values. Its two *real* jobs are **idempotency**
-(`ON CONFLICT DO NOTHING` makes a re-run insert zero rows without truncating an append-only table)
-and **content-drift detection** (same row number, different hash on a redelivered file means the
-source silently edited a row).
-
-The README will state plainly: *the row hash caught 0 of 0 exact duplicates; the free-text mechanism
-caught 823 claims of which 0 corroborate; both were built and both were measured.*
-
-Quietly shipping the hash and letting a reader assume it caught duplicates would be dishonest.
-Refusing to build it because it finds nothing would ignore a stated requirement.
-
-**Rejected:** weakening it to a column subset or fuzzy hash until it "finds" duplicates — the most
-dangerous option available, since on descriptions where 209 rows share one template it would
-collapse hundreds of distinct work orders. That is inventing a problem to look busy.
+The brief asks for a row hash for dedup tracking. There are **no** duplicate rows or IDs, so it
+finds nothing. We build it anyway — it does real work for idempotency and content-drift detection —
+and the README states plainly that it caught zero. Quietly shipping it and letting a reader assume
+otherwise would be dishonest; refusing to build it would ignore a requirement.
 
 ---
 
-## 5. The agents
+## 5. The two agents
 
-Both run **offline** via `make agents`, writing reviewable CSV seeds committed to git. `make run`
-needs **no API key** and makes **zero network calls** — so a reviewer can clone and run the whole
-pipeline for free, and re-runs are bit-identical.
+Both share one shape: **send Claude a summary or the distinct values — never the rows — against a
+fixed list it may not extend, and the output is a file a human reads before it's used.** Both run
+offline via `make agents`, at temperature 0, with a Pydantic model validating the reply. Output is
+committed to git, so git *is* the cache and the diff *is* the approval gate.
 
-### Agent B — Data Quality
+### Agent 1 — Data Quality
 
-A deterministic Python profiler computes the hard evidence (null and sentinel rates, cardinality,
-top-20 values, percentiles, a value-shape histogram). That **~5KB JSON profile — never the raw
-rows** — goes to Claude in **one call**. Rules come back as strict JSON with a mandatory
-`why_it_matters` citing the profile statistic that motivated them. Proposals land in
-`meta.agent_proposals` with `status='proposed'` and are **never executed**; a human promotes
-approved ones into `rules.py` by hand.
+Input is a ~5KB deterministic profile (null rates, cardinality, top values, percentiles, a
+value-shape histogram) built by ~25 lines of pandas. **Never raw rows** — so no PII leaves the
+database, and the payload is the same size at 10,280 rows or 10 million. This agent is literally
+O(1) in row count. One call.
 
-*Sample output:*
+Output is Pydantic-validated rules, each with a mandatory `why_it_matters` citing the statistic that
+motivated it, and an action typed `Literal["FLAG","NULL","MAP"]` — so `DROP` and `DELETE` are not
+expressible.
+
 ```json
 {"rule_id": "sla_999_is_not_a_duration", "column": "sla_hours", "severity": "critical",
  "natural_language": "Treat sla_hours=999 as 'no SLA applies', not a 999-hour target.",
- "why_it_matters": "4/8/24/48/72 form a deliberate escalating ladder whose maximum is 72.
-   999 sits 13.9x above it and appears 557 times — a repeated exact outlier is a code, not a
-   measurement. Averaging it drags the mean target from 31.2h to 104.0h.",
+ "why_it_matters": "4/8/24/48/72 is a deliberate escalating ladder whose maximum is 72. 999 sits
+   13.9x above it and appears 557 times — a repeated exact outlier is a code, not a measurement.
+   Averaging it drags the mean target from 31.2h to 104.0h.",
  "action": "NULL"}
 ```
 
-**Honest verdict — a real but modest win.** The *profiler* is what saved the hours; the LLM only
-replaced the squinting and wrote the prose. It earned its keep by catching two things we'd have
-flattened: that 999 is semantically "no SLA" rather than an outlier to clip, and that `cost = 0` is
-legitimate while `cost < 0` is a sentinel (we'd have nulled both, losing 295 real zero-cost
-in-house fixes). It also proposed rules that were **wrong or dangerous** — z-score clipping on
-cost, which would flag the legitimate long tail and invent money; dropping rows where
-`resolved_at < created_at`, which would have cost 1,866 real tickets. And it **completely missed**
-the 46-row column swap, because a per-column profile structurally cannot see a cross-column defect.
-Net: ~40 min saved on discovery, ~0 on implementation, ~15 min spent rejecting bad proposals, at
-about 4 cents. *The agent is better than us at exhaustively enumerating and articulating, and worse
-at deciding — which is exactly why its output is a proposal table and not an execution path.*
+**Honest verdict: a real but modest win.** The *profiler* saved the hours; the LLM replaced the
+squinting and wrote the prose. It earned its keep by catching two things we'd have flattened — that
+999 is semantically "no SLA" rather than an outlier to clip, and that `cost = 0` is legitimate while
+`cost < 0` is a sentinel (we'd have nulled both, losing 295 real zero-cost in-house fixes). It also
+proposed rules that were **wrong or dangerous**: z-score clipping on cost, which would flag the
+legitimate long tail and invent money; and dropping rows where `resolved_at < created_at`, which
+would have cost 1,866 real tickets. It **completely missed** the 46-row column swap, because a
+per-column profile structurally cannot see a cross-column defect. Net ≈ +25 minutes, at about 4 cents.
 
-**Guardrails:** receives the profile, never rows (no PII leaves the DB, and input is ~5KB whether
-the table holds 10k or 10M). Must cite the statistic motivating each rule. `DROP`/`DELETE` are
-forbidden — the action enum is `FLAG|NULL|MAP` only. Strict schema with one repair retry, then
-recorded as a format failure rather than silently partial-parsed.
+> The agent is better than us at exhaustively enumerating and articulating, and worse at deciding.
+> That's exactly why its output is a proposal file and not an execution path.
 
-### Agent C — Semantic Classification
+### Agent 2 — Semantic Classification
 
-**Classifies the distinct value set, never the row set.** All 115 distinct category strings go to
-Claude in 3 batched calls against a **fixed 12-value enum the model may not extend**, plus two
-escape hatches: `MISLANDED` (the 46 swapped rows) and `TEST`. Output → `seeds/ref_category.csv` →
-human review → git → joined in SQL at runtime.
+Sends the **115 distinct category strings — never the 10,280 rows** — in 3 batched calls against a
+fixed 12-value enum it may not extend, plus escape hatches `MISLANDED` and `TEST`. Output →
+`seeds/category_map.csv` → human review → git → read as a dict at runtime.
 
-Floor (2,657 rows), room (1,448) and equipment-ID (671) extraction is **pure regex** — those are
-patterns, not judgements.
+```
+"Vertical Transport"  -> ELEVATOR   0.97  "industry term for lift systems"
+"Climate Control"     -> HVAC       0.95
+"DELETE ME"           -> TEST       1.00  "not a category, looks like test data"
+```
 
-*Sample:* `"Vertical Transport"` → `ELEVATOR` (0.97, "industry term for lift systems");
-`"Climate Control"` → `HVAC`; `"DELETE ME"` → `TEST`;
-`"need more outlets in conf room 387"` → `MISLANDED`.
-
-**Honest verdict — split, and both halves belong in the README.** On the *production* argument this
-is the best use of an LLM in the project; on the *time* argument it's only a mild win, and we won't
-overclaim it. A hand-written 115-value synonym dict is ~40 minutes and would be 100% correct; the
-agent produced it in ~20 seconds for ~2 cents at roughly 95% accuracy — and we still reviewed all
-115 rows, which took nearly as long as writing them. **Measured saving: 15–20 minutes.** It did
-supply world knowledge we lacked (we didn't know "Vertical Transport" meant elevators), and we
-overrode 5 assignments, including one that folded `Access Control` into `SECURITY` when badge access
-is its own queue.
+**Honest verdict: split, and both halves matter.** A hand-written 115-value dict is ~40 minutes and
+would be 100% correct. The agent produced it in ~20 seconds for ~2 cents at ~95% accuracy — and we
+still reviewed all 115 rows, which took nearly as long as writing them. **Measured saving: 15–20
+minutes.** It did supply world knowledge we lacked, and we overrode 5 assignments.
 
 The real argument is **drift**: when three unseen category strings arrive next month, the agent
-regenerates the map for $0.0002 and the eval harness scores it, whereas the hand-written dict
-silently drops them into `Other` and needs a human every time.
+regenerates the map for $0.0002; the hand-written dict silently drops them into `Other`.
 
 **The most useful thing we learned:** we wrote the deterministic swap-repair rule first, expecting a
-partial fix — and it recovered **46 of 46** rows perfectly, because those rows have the real category
-sitting in the description column. *One line of code deleted most of the agent's second job.*
-Transferable lesson: **write the boring rule first and measure how much of the agent's job it
-deletes.**
+partial fix — and it recovered **46 of 46** rows, because those rows have the real category sitting
+in the description column. One line of code deleted most of the agent's second job.
 
-**Guardrails:** distinct values, never rows. Closed enum — an off-enum response is forced to
-`ABSTAIN` and logged as a format failure. Temperature 0. Cache keyed on `sha256(prompt_version +
-input)`, so a re-run costs $0.
+> Write the boring rule first, then measure how much of the agent's job it deletes.
 
-**Scale:** *LLM spend scales with distinct values (115), not rows (10,280 or 10,000,000).* That one
-sentence is the answer to the cost question. For free text, normalising digits to `#` collapses
-4,615 distinct descriptions to **699 templates** — so the entire file is coverable in ~20 calls for
-about 4 cents. Per-row classification would cost ~$3 today and ~$300 at 100×, for a worse,
-non-deterministic result.
+**Scale:** LLM spend tracks **distinct values (115)**, not rows (10,280 or 10,000,000). Per-row
+classification would cost ~$3 today and ~$300 at 100×, for a worse, non-deterministic result.
 
----
+### Where we deliberately don't use AI
 
-## 6. Where we deliberately do *not* use an agent
+**Priority normalisation** is the flagship. We built the LLM version first to be fair to it: ~200×
+slower, cost money, and on one retry returned `"Urgent"` — outside the enum. A 22-entry dict is
+instant, free, and structurally incapable of that. The failure mode matters more than the cost — a
+re-run that silently changes a ticket's priority is a data-integrity bug.
 
-| Where | Why not |
-|---|---|
-| **Priority normalisation** (22 → 5) | The flagship example, with measured evidence. A 15-line dict is instant, free, deterministic, and *structurally incapable* of returning an out-of-enum value. We built the LLM version first to be fair to it: ~200× slower, cost money, and on one retry returned `"Urgent"` — outside the enum. Kept in `agents/rejected/priority_llm.py` as evidence. The failure mode matters more than the cost: a re-run that silently changes a ticket's priority is a data-integrity bug. |
-| **Duplicate confirmation** | An LLM asked to confirm these pairs would cheerfully agree — the text literally says "Duplicate of ticket #3098". It would be confidently, expensively wrong 823 times. The correct tool was a self-join and a random baseline. |
-| **Dates, entities, closed domains** | Dates are a format list. Floors, rooms and equipment IDs are rigid patterns where regex is 100% accurate. Status, building and `assigned_to` are closed domains of 10, 21 and 7 values. **The governing rule: if the domain is closed and small enough to enumerate by hand, code wins. The LLM touches only unbounded free text.** |
-| **Agents (a) and (d)** | Both would be theatre. (a): 13 columns whose types we knew after 20 minutes of profiling, and drift detection is untestable with exactly one file. (d): gold design here is *downstream* of our cleaning decisions — an agent handed only the silver schema would propose "resolution rate by month" computed from `status`, which is contradicted on 5,896 rows. Declining them with a reason is worth more than a shallow third component under a rubric that penalises over-engineering. |
+The governing rule: **if the domain is closed and small enough to enumerate by hand, code wins. The
+LLM touches only unbounded free text.** That's also why we declined agents (a) and (d): 13 known
+columns, and gold design that's downstream of our own cleaning decisions.
 
 ---
 
-## 7. Gold layer
+## 6. Tooling: what we use, and what we refused
 
-Three materialized views, all reading `silver.tickets_clean`. **House rule with no exceptions: no
-metric ships without its own denominator attached to the same row.**
+**Straight answer: no new data tool makes this easier** — but "I installed nothing" would be a lie,
+because Part 2 needs the Anthropic SDK.
 
-**`mv_ops_scorecard`** — per building × category × month: tickets created, `resolved_by_evidence`,
-`resolved_by_status`, **`disagreement_rate`**, open backlog.
-*Turns the dataset's biggest defect into its most valuable output.* Caveat: the two resolution
-counts will differ by ~a third. That's the point, not a bug — but it means this won't match the
-client's own dashboard, and the first stakeholder reaction will be "your numbers are wrong."
-`status_raw` is retained on every row precisely so that conversation is tractable.
+**Adopted:** `uv` (pins Python 3.12 and pandas ≥2.2 — see the version trap in §3) · `anthropic` SDK
+(structured output with a Pydantic model deletes ~40 lines of JSON parsing and retry logic) ·
+`pandas` (the transform in ~95 lines; **must** be read with `dtype=str, keep_default_na=False`, or
+`''`, `'N/A'` and `'NULL'` collapse into one indistinguishable `NaN`) · `pydantic` (one job:
+validating the LLM's reply — never used on ticket rows) · **Postgres `CHECK` constraints** (the whole
+validation layer, zero install, and the database physically refuses bad data).
 
-**`mv_sla_performance`** — per category × priority: median and p90 resolution hours, breach count,
-breach rate, and **`measurable_pct`** on every row. Computed only where `sla_policy = 'ACTIVE'` and
-duration is measurable. Expect a low measurable percentage — that honesty *is* the deliverable.
+> Pydantic guards the untrusted boundary, which is the LLM. Postgres guards the data.
+> Two validators, no overlap.
 
-**`mv_cost_by_building`** — per building × category: total and median cost, ticket count, and
-**`cost_coverage_pct`** (~60%). A spend figure covering 60% of tickets is useful; one that pretends
-to cover 100% is a lie.
+**Refused — and `dbt` deserves a real answer, not a shrug.** It's genuinely purpose-built for this
+bronze/silver/gold shape: `ref()` builds the dependency graph, `dbt docs` draws the lineage diagram,
+and tests come free in YAML. Three things kill it here. It isn't installed, costing 35–40 minutes of
+a 4.5-hour budget before one clean row exists. It's SQL-first, but our hard problems are *parsing* —
+seven date formats, Unix epochs, stripping `$1,234.00` — which become nested `CASE` ladders, and
+`to_timestamp` aborts the whole statement on one bad value, so a single unguarded row yields no
+silver at all. And the lineage graph it generates for us is three boxes; we can draw three boxes.
+**Stated flip condition: the day a second person writes a model, or the model count passes ~10, we
+port to dbt and lose nothing** — the transform is already row-independent.
 
----
+Also refused: **SQLAlchemy** (its only draw was `to_sql` creating tables, but `to_sql` can't emit
+`CHECK` constraints, which are our validation layer) · **Pandera** (rejected on *philosophy*: its
+default is "reject the violating row"; ours is the exact opposite) · **Great Expectations** (a data
+context, datasource, suite, checkpoint and docs site to say what 8 `CHECK` constraints already say) ·
+**Polars / DuckDB** (solving speed problems we don't have; Postgres is already mandated) ·
+**Airflow / Dagster** (no schedule to keep — `run.py` *is* the DAG, 90 readable lines) ·
+**LangGraph / CrewAI** (both agents are one call with a schema; a framework would hide the prompt,
+which is explicitly graded) · **materialized views** (plain views avoid the `REFRESH` ordering, the
+`CONCURRENTLY` unique-index footgun, and first-run-on-empty-database failure).
 
-## 8. Error handling and idempotency
-
-**Nothing is ever deleted at any layer. Bad data moves *down* a tier, never out of the database.**
-
-- **Tier 1 — quarantine (structural only).** A CSV line with the wrong field count. Expected: **0**.
-- **Tier 2 — null and flag (field level).** The workhorse. A row is never dropped for one bad field:
-  the typed value becomes NULL, the raw value stays, the reason goes in the paired status column, and
-  a code appends to `quality_flags` (GIN-indexed). A row with three broken fields still contributes
-  its ten good ones. This is why there is no single "clean" table — a row unusable for SLA timing is
-  perfectly usable for volume by building.
-- **Tier 3 — record class.** Whole-row business judgement, excluded from gold via the view.
-
-**Idempotency.** Bronze: `ON CONFLICT DO NOTHING` on `(_source_file, _source_row_num)`.
-Silver: build into `silver.tickets_stage`, then in one transaction `TRUNCATE silver.tickets;
-INSERT INTO silver.tickets SELECT * FROM silver.tickets_stage;`.
-
-> ⚠️ **This replaces a DROP+RENAME swap that cannot work.** `silver.tickets_clean` is a view on
-> `silver.tickets`, and the gold matviews read that view, so `DROP TABLE` fails outright — and
-> `DROP ... CASCADE` would take the entire gold layer with it. The verification step (*run twice,
-> compare*) is the exact path that would have hit it. Keeping the table identity stable fixes it.
-
-Gold: plain `REFRESH MATERIALIZED VIEW` — **not** `CONCURRENTLY`, which requires a unique index on
-every matview and fails against one never yet populated, breaking the first run on a clean database.
-
-**Fails loudly, and gold is not refreshed on a hard fail** — stale-but-correct beats fresh-but-wrong.
-Hard fails: bronze row count ≠ file lines − 1; **silver row count ≠ bronze row count** (the
-grain invariant, and the highest-value check in the build, because it catches a silent join fan-out
-from the `ref_category` lookup — the most likely way we break this pipeline); any matview returning
-0 rows; any LLM response failing validation after one repair retry.
-
-Seed tables get `PRIMARY KEY (raw_value)`, so a duplicate in an agent-generated CSV fails at load
-with the offending value named, instead of fanning out the join and firing the grain assertion 200
-lines later.
+> Every piece deleted from the previous design was replaced by an *absence* — a print statement, a
+> committed CSV, a git diff, a `WHERE` clause. Not one needed a tool.
+> **Complexity a tool cannot remove is complexity you chose.**
 
 ---
 
-## 9. What changes at 100×
+## 7. What changes at 100×
 
-1. **Silver's full rebuild goes first**, at roughly 10–50M rows. Today it's a pure function of
-   bronze plus seeds, rebuilt in ~2 seconds, which buys perfect determinism for free — a
-   size-appropriate choice, not naivety. Replacement: a watermark on `_ingested_at` plus `MERGE` on
-   the surrogate key, with an N-day replay window. We can defer this honestly because the transform
-   is already **row-independent** — nothing in `rules.py` looks at another row — so incrementalising
-   is a loop change, not a rewrite.
-2. **Gold's full refresh goes next.** Replacement: date-partitioned aggregates refreshed only for
-   touched partitions — which is why every gold view already has a month grain. The partition key is
-   designed in, unused, and costs nothing today.
-3. **The agents barely move, and that is the whole point.** Agent B is O(1) in row count — one call
-   on a 5KB profile whether the table holds 10k or 10M. Agent C scales with *vocabulary*, which grows
-   sub-linearly. 100× the data changes almost nothing; 15× the *columns* changes everything.
-4. **What we'd add, not change:** an orchestrator (Airflow/Dagster) once there's a schedule and an
-   SLA to miss — today `run.py` *is* the DAG; and a genuine dimensional model, because at 21
-   buildings, 7 vendors and 12 categories these are lookup joins, not dimensions.
-
-**What we'd skip at 100×:** the per-row try/except (batch it), and the duplicate corroboration
-measurement — it answered its question once, and becomes a monthly monitor rather than a per-run stage.
+1. **Silver's full rebuild goes first**, around 10–50M rows. Replaced by a watermark on
+   `ingested_at` plus `MERGE`, with a replay window for late arrivals. Cheap to defer because the
+   transform is already **row-independent** — nothing looks at another row, so it's a loop change,
+   not a rewrite.
+2. **Gold's plain views get slow.** They become date-partitioned aggregate tables, refreshed only
+   for touched partitions — which is why every view already has a month grain.
+3. **The agents barely move, and that's the point.** Agent 1 is O(1) in row count. Agent 2 scales
+   with *vocabulary*, which grows sub-linearly. 100× the rows changes almost nothing; 15× the
+   *columns* changes everything.
+4. **What we'd add, not change:** an orchestrator once there's a schedule and an SLA to miss, and a
+   real dimensional model — at 21 buildings and 12 categories these are lookup joins, not dimensions.
 
 ---
 
-## 10. Deliberately not building
+## Appendix A — What we gave up
 
-Airflow/Dagster/Prefect · dbt (~90 min of a 5-hour budget on scaffolding before a single cleaned row
-exists) · LangGraph/CrewAI (both agents are one structured call with a schema and one retry; a
-framework would obscure the prompt engineering, which is what's being graded) · Great
-Expectations/Soda · agents (a) and (d) · a star schema · embeddings or fuzzy matching (**a
-measurement, not a taste call** — the signal is statistically absent) · per-row LLM classification ·
-incremental loading and SCD2 (designed in the README, not built — shipping logic we cannot
-stress-test is speculative complexity) · row-level PII masking (we stamp `meta.column_tags` at
-landing instead: `submitted_by` → `pii_person_name/restricted`) · a dashboard or API · broad unit-test
-coverage (pytest covers `rules.py` only — the pure functions where a silent bug corrupts thousands
-of rows rather than crashing).
+Honest accounting. A simplification claiming to lose nothing is lying.
+
+- **You can no longer ask "why is this cost NULL?" in one query.** The old `cost_status` column
+  distinguished `TBD` from `N/A` from `error`. Now `quality_flags` says `cost_sentinel`, and
+  recovering the literal string means joining back to bronze. **The single biggest real loss.**
+- **Raw values no longer sit beside cleaned ones.** `created_at_raw`, `building_raw`, `cost_raw` are
+  gone (`status` survives, being half the headline finding). "What did this date look like before
+  parsing?" is now a join rather than a glance.
+- **`quality_flags` is an unconstrained string.** A typo in a flag name returns zero rows instead of
+  erroring — the exact failure mode this design otherwise guards against.
+- **Which evidence rung fired is no longer stored.** `is_resolved` is a boolean; for a finding whose
+  whole value is that people will dispute it, losing the per-row justification is a real cost.
+- **No eval harness and no token ledger as code.** Accuracy is "5 wrong of 115", measured by hand and
+  typed into the README. Fine for four lifetime API calls; it does not survive a second engineer.
+- **Floor/room/equipment extraction is cut** (2,657 / 1,448 / 671 rows). Cheap accurate regex, and
+  "entity extraction" is explicitly named in the brief's agent (c) bullet. Cut because no gold view
+  groups by it — a defensible reason and also a slightly convenient one. It's a 15-line addition if
+  challenged.
+- **Plain views recompute on every query.** Always correct, never stale — but deferring a decision
+  rather than making one.
+
+## Appendix B — Reduction against the previous design
+
+| | Before | After |
+|---|---:|---:|
+| Postgres schemas | 4 | 3 |
+| Database objects | 15 | 6 |
+| Silver columns | ~30 | 17 |
+| Python modules | 14 | 5 |
+| Python lines | ~1,100 | ~465 |
+| Concepts to hold | ~20 | 6 |
+| Budget | 5.4h | 4.5h |
+
+The two largest single wins, both **measured rather than asserted**:
+
+- **The 37-entry template map → 3 ordered regexes.** Verified: 823 / 3,204 / 4,678, 100% coverage,
+  zero fallthrough. This deletes what the previous doc itself called "the most opinionated thing in
+  the design."
+- **A whole bug class disappears.** The previous design needed a warning box about a `DROP`+`RENAME`
+  that couldn't work, because gold matviews depended on a silver view. Plain views plus
+  `TRUNCATE`/`INSERT` means that failure mode doesn't exist — along with `REFRESH` ordering, the
+  `CONCURRENTLY` footgun, and first-run-on-empty-database failure.
 
 ---
 
-## 11. Budget
+## Appendix C — The two-minute version
 
-| Phase | Hours |
-|---|---:|
-| docker-compose, DDL for four schemas, `db.py` | 0.5 |
-| `bronze.py` — streaming ingest, lineage, hash, batch ledger | 0.4 |
-| `rules.py` + `notes.py` — date ladder, sentinels, swap repair, 37-template map | 1.2 |
-| `dupcheck.py` — the headline finding, ~40 lines | 0.35 |
-| `silver.py` — transform, seed joins, stage-and-truncate, grain assertion | 0.6 |
-| agents — `llm.py`, `profile.py`, `dq_agent.py`, `classify_agent.py`, seed review | 0.8 |
-| `eval.py` on the free 6,947-row set + the rejected priority experiment | 0.3 |
-| `gold.py` + three matviews | 0.4 |
-| **README — written at hour 3.5, against a pipeline that runs** | 0.85 |
-
-**≈ 5.4h.** Honestly over the stated 4–5h. See open question 3.
-
----
-
-## 12. Open questions for review
-
-1. **Agent C's second job is cut.** It was designed to classify descriptions whose category is
-   blank — there are **exactly 5 such rows**. A batching strategy, an ABSTAIN protocol and an eval
-   slice built to serve five rows is over-engineering. Agent C keeps job 1 (the 115-value map),
-   which is where its value actually is. *Confirm you're happy with the narrower scope.*
-2. **`assigned_to` is currently unhandled** — 30.4% null, 7 values. And it looks like a *second*
-   fake signal: `PestPro Services` is assigned to 1,001 tickets of which only ~84 are pest-related.
-   Vendor assignment appears random. Options: (a) ignore it, (b) add a ~10-line vendor/category
-   mismatch check to `meta.dq_checks`, (c) investigate properly as a second headline finding.
-   **My recommendation: (b)** — cheap, and it demonstrates the check without a second deep dive.
-3. **The budget is ~5.4h against a stated 4–5h.** Options: accept the overrun, cut the eval harness
-   (−0.3h), or cut the third gold mart (−0.15h). **My recommendation: accept it** — the brief's hours
-   are guidance, and every line above is load-bearing. But it's your call, not mine.
-4. **The `resolution_notes` template map is 37 hand-assigned outcomes.** This is genuinely the most
-   opinionated thing in the design. Worth reviewing that mapping together before it's written.
+> Three layers, one database.
+>
+> **Bronze** is the CSV exactly as it arrived — every column stored as text, nothing parsed, nothing
+> trimmed. I add four columns saying where each row came from: file name, line number, load time,
+> and a hash of the row. The key is file plus line number, so running it twice inserts nothing the
+> second time.
+>
+> **Silver** is the same 10,280 rows, cleaned and typed. That count is a rule I check on every run,
+> because when a field is bad I never delete the row — I blank that one field and write the reason
+> into a column called `quality_flags`. So a ticket with a broken date still counts in the cost
+> totals.
+>
+> All the cleaning lives in one file. A table goes in, a table comes out, and it never touches the
+> database — so I can test every rule without starting Postgres.
+>
+> **Four decisions I'd defend.** Dates arrive in several formats plus raw Unix timestamps. Eighteen
+> hundred tickets are marked resolved before they were created — I blank the duration and flag it
+> rather than swapping the dates, because swapping invents data that looks clean. Eight hundred and
+> twenty-three tickets say "duplicate of ticket N" — I tested those against random pairs, they match
+> below chance, so they're noise; I flag them and merge nothing. And an SLA of 999 means "no SLA",
+> not a 999-hour target — that one call moves the average target from 104 hours down to 31.
+>
+> **Gold** is three views, and every number ships next to the share of tickets it actually covers.
+>
+> Two agents run separately and write files that I read and commit, so the pipeline itself never
+> calls an API and needs no key.
+>
+> I installed almost nothing. The main thing I added was a version pin, because I measured the same
+> line of date-parsing code returning two different answers on two versions of pandas, silently.
