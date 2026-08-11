@@ -205,8 +205,31 @@ def test_month_first_evidence_is_one_sided(raw_rows):
 
 
 def test_ambiguous_dates_are_flagged(silver):
+    """1,797, not the 1,805 this originally pinned.
+
+    The earlier number included 8 rows of '00/00/0000'. That value matches the
+    numeric-date shape and satisfies both `<= 12` checks, so it was flagged
+    `ambiguous_date` — asserting a reading had been chosen when in fact nothing
+    parsed at all. A value that is not a date cannot be an ambiguous one.
+
+    Found by the data-quality agent's profiler, which surfaced '00/00/0000' as
+    its own shape bucket. The agent's own proposed *rules* were all either
+    already implemented or wrong; the deterministic profiler feeding it is what
+    caught this.
+    """
     flagged = silver["quality_flags"].str.contains("ambiguous_date").sum()
-    assert int(flagged) == 1_805
+    assert int(flagged) == 1_797
+
+
+def test_a_non_date_is_never_called_ambiguous(silver):
+    """The regression guard for the above: '00/00/0000' must not parse AND must
+    not be flagged ambiguous. It should carry created_at_unparsed instead."""
+    from pipeline.transform import is_ambiguous_date, parse_timestamp
+
+    assert parse_timestamp("00/00/0000") is None
+    assert is_ambiguous_date("00/00/0000") is False
+    # ...while a genuinely undecidable value still is flagged
+    assert is_ambiguous_date("02/03/2025") is True
 
 
 # --------------------------------------------------------------------------- #

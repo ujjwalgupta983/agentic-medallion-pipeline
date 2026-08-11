@@ -1,0 +1,112 @@
+{
+  "status": "PROPOSALS \u2014 NOT EXECUTED. A human promotes accepted rules into src/pipeline/transform.py by hand.",
+  "model": "google/gemma-4-26b-a4b-it:free",
+  "prompt_version": 1,
+  "profile_bytes": 7549,
+  "prompt_tokens": 4857,
+  "completion_tokens": 1348,
+  "seconds": 61.01,
+  "entries_returned": 12,
+  "accepted": 12,
+  "silent_zero": false,
+  "problems": [],
+  "rejected": [],
+  "rules": [
+    {
+      "rule_id": "cost_unusable_sentinels",
+      "column": "cost",
+      "severity": "HIGH",
+      "natural_language": "Replace 'N/A', 'TBD', and 'error' with NULL in the cost column.",
+      "why_it_matters": "cost has 494 'N/A' and 484 'TBD' values (9.5% of rows) that a SUM would silently skip.",
+      "action": "NULL"
+    },
+    {
+      "rule_id": "cost_negative_values",
+      "column": "cost",
+      "severity": "MEDIUM",
+      "natural_language": "Flag negative cost values.",
+      "why_it_matters": "numeric* parses=5654 min=-999 max=14996.2, indicating negative values are present.",
+      "action": "FLAG"
+    },
+    {
+      "rule_id": "sla_hours_unusable_sentinels",
+      "column": "sla_hours",
+      "severity": "HIGH",
+      "natural_language": "Replace 'N/A' with NULL in the sla_hours column.",
+      "why_it_matters": "sla_hours has 1032 'N/A' values (9.9% of rows) that would skew averages.",
+      "action": "NULL"
+    },
+    {
+      "rule_id": "sla_hours_negative_values",
+      "column": "sla_hours",
+      "severity": "MEDIUM",
+      "natural_language": "Flag negative sla_hours values.",
+      "why_it_matters": "sla_hours numeric* min=-1, indicating negative values are present.",
+      "action": "FLAG"
+    },
+    {
+      "rule_id": "priority_unusable_sentinels",
+      "column": "priority",
+      "severity": "MEDIUM",
+      "natural_language": "Replace '???' and 'null' with NULL in the priority column.",
+      "why_it_matters": "priority has 6 '???' and 4 'null' values (0.1% of rows) that are not valid priorities.",
+      "action": "NULL"
+    },
+    {
+      "rule_id": "priority_normalization",
+      "column": "priority",
+      "severity": "LOW",
+      "natural_language": "Map various priority strings like 'hi', 'high', and 'critical' to a canonical format.",
+      "why_it_matters": "priority top values include 'hi'=591, 'high'=575, and 'critical'=564, showing high inconsistency in naming.",
+      "action": "MAP"
+    },
+    {
+      "rule_id": "category_normalization",
+      "column": "category",
+      "severity": "LOW",
+      "natural_language": "Normalize category strings to a standard case (e.g., title case).",
+      "why_it_matters": "category top values show 'Pest'=276, 'pest control'=256, and 'Pest Control'=249 are likely the same category.",
+      "action": "MAP"
+    },
+    {
+      "rule_id": "status_normalization",
+      "column": "status",
+      "severity": "LOW",
+      "natural_language": "Map status strings like 'Open', 'Closed', 'Resolved', and 'In Progress' to standardized values.",
+      "why_it_matters": "status top values show 'Open'=1714 and 'Resolved'=1614 are highly frequent but might have casing or spelling variations.",
+      "action": "MAP"
+    },
+    {
+      "rule_id": "building_unusable_sentinels",
+      "column": "building",
+      "severity": "LOW",
+      "natural_language": "Replace '???' and 'unknown' in the building column with NULL.",
+      "why_it_matters": "building has 10 '???' and 9 'unknown' values (1.8% of rows) that are not valid building names.",
+      "action": "NULL"
+    },
+    {
+      "rule_id": "assigned_to_missing_null",
+      "column": "assigned_to",
+      "severity": "MEDIUM",
+      "natural_language": "Replace empty strings in assigned_to with NULL.",
+      "why_it_matters": "assigned_to has 3122 blank values (30.4% of rows), representing unassigned tickets.",
+      "action": "NULL"
+    },
+    {
+      "rule_id": "ticket_id_cleanup",
+      "column": "ticket_id",
+      "severity": "LOW",
+      "natural_language": "Replace 'N/A' and 'NULL' sentinels in ticket_id with NULL.",
+      "why_it_matters": "ticket_id has 9 'N/A' and 5 'NULL' values (0.2% of rows) which are not valid IDs.",
+      "action": "NULL"
+    },
+    {
+      "rule_id": "created_at_sentinels",
+      "column": "created_at",
+      "severity": "MEDIUM",
+      "natural_language": "Replace '00/00/0000' and 'TBD' in created_at with NULL.",
+      "why_it_matters": "created_at has 8 '00/00/0000' and 5 'TBD' values (0.2% of rows) that are invalid dates.",
+      "action": "NULL"
+    }
+  ]
+}

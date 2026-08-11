@@ -152,6 +152,13 @@ def is_ambiguous_date(value: str | None) -> bool:
     if not match:
         return False
     first, second = int(match.group(1)), int(match.group(2))
+    # A value that is not a date cannot be an ambiguous one. `00/00/0000` matches
+    # the numeric shape and satisfies both <= 12 checks, so it was being flagged
+    # `ambiguous_date` on 8 rows — implying a reading had been chosen when in
+    # fact nothing parsed at all. Found by the data-quality agent's profiler,
+    # which surfaced '00/00/0000' as its own shape bucket.
+    if first == 0 or second == 0:
+        return False
     return first <= 12 and second <= 12
 
 
