@@ -14,9 +14,14 @@ SCHEMA_FILE = ROOT / "sql" / "schema.sql"
 
 PG_PORT = os.environ.get("TURGON_PG_PORT", "5434")
 
+# lock_timeout turns a hang into a legible error. Without it, a connection
+# holding ACCESS SHARE while idle-in-transaction against another that wants
+# ACCESS EXCLUSIVE (silver's TRUNCATE) waits forever, and the symptom is a test
+# run that never returns rather than one that fails. 15s is far longer than any
+# real operation here, so it only ever fires on a genuine deadlock.
 DATABASE_URL = os.environ.get(
     "DATABASE_URL",
-    f"postgresql://turgon:turgon@localhost:{PG_PORT}/tickets",
+    f"postgresql://turgon:turgon@localhost:{PG_PORT}/tickets?options=-c%20lock_timeout%3D15s",
 )
 
 # The 13 source columns, in file order. This ordering is load-bearing: the row

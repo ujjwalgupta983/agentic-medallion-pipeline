@@ -1,0 +1,279 @@
+"""The single entrypoint: `python -m pipeline.run` — bronze -> silver -> gold.
+
+    make run                                      the whole pipeline
+    uv run python -m pipeline.run --stage silver  one stage on its own
+
+`run_pipeline` below is the pipeline. It is meant to be read top to bottom in one
+screen, and every line in it is either a stage or a gate. Anything that needed
+more explanation than a sentence lives in the module it belongs to.
+
+NO NETWORK. NO API KEY. NOT EVER.
+This module imports pipeline.bronze, pipeline.silver, pipeline.gold and nothing
+else from the package — in particular it never imports pipeline.agents. The
+classification agent is a separate program (`make agents`) whose output is a
+committed CSV, seeds/category_map.csv, which the silver transform reads off disk
+like any other seed. That separation is the reason this pipeline runs on a laptop
+with no credentials, in CI, and on a plane. An LLM call inside the nightly load
+would make every run non-deterministic, un-replayable and rate-limitable, and
+would make an outage at a vendor an outage in the warehouse.
+tests/test_run.py asserts the import graph, because a docstring is not a
+constraint.
+
+THE HARD GATE
+Between silver and gold sits one check: bronze row count == silver row count.
+Silver is one row per bronze row by definition, so any difference means the
+transform dropped or duplicated rows — the single failure mode that raises
+nothing, changes no test's expectations, and makes every downstream aggregate
+wrong by an amount nobody can reconstruct afterwards. When it trips, gold is NOT
+rebuilt and the process exits non-zero.
+
+Not rebuilding gold is the whole point, and on this design it costs nothing:
+silver's load is one transaction that rolls back on failure, so the previous good
+silver is still there, and gold's plain views keep returning the previous good
+answer. Stale-but-correct beats fresh-but-wrong, and here stale is not even a
+compromise — it is the last state that was true.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import time
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+
+from psycopg2.extensions import connection as Connection
+
+from pipeline import bronze, db, gold, silver
+
+log = logging.getLogger("pipeline.run")
+
+STAGES: tuple[str, ...] = ("bronze", "silver", "gold")
+
+
+class GrainViolation(RuntimeError):
+    """bronze and silver disagree on how many rows exist."""
+
+
+# --------------------------------------------------------------------------- #
+# Reporting
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class StageReport:
+    """One stage's outcome, in the three numbers the brief asks each stage for."""
+
+    name: str
+    status: str  # ok | failed | skipped
+    rows_in: int | None
+    rows_out: int | None
+    seconds: float
+    detail: str = ""
+
+
+@dataclass
+class PipelineReport:
+    requested: tuple[str, ...]
+    stages: list[StageReport] = field(default_factory=list)
+    gate: str = ""
+    error: BaseException | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+    def add(self, stage: StageReport) -> None:
+        self.stages.append(stage)
+
+    def finish(self, error: BaseException | None = None) -> PipelineReport:
+        """Close the report out, marking anything that never ran as skipped."""
+        self.error = error
+        ran = {s.name for s in self.stages}
+        for name in self.requested:
+            if name not in ran:
+                self.add(StageReport(name, "skipped", None, None, 0.0, "not reached"))
+        return self
+
+    def render(self) -> str:
+        """The summary table. Printed to stdout, so it survives log redirection."""
+        rule = "=" * 78
+        lines = [rule, "  PIPELINE SUMMARY", rule]
+        lines.append(f"  {'stage':<8}{'status':<10}{'rows in':>10}{'rows out':>11}{'seconds':>9}")
+        lines.append("  " + "-" * 76)
+        for s in sorted(self.stages, key=lambda s: STAGES.index(s.name)):
+            lines.append(
+                f"  {s.name:<8}{s.status:<10}"
+                f"{_n(s.rows_in):>10}{_n(s.rows_out):>11}{s.seconds:>9.2f}"
+            )
+            if s.detail:
+                lines.append(f"      {s.detail}")
+        lines.append("  " + "-" * 76)
+        if self.gate:
+            lines.append(f"  grain gate: {self.gate}")
+        lines.append(f"  total:      {sum(s.seconds for s in self.stages):.2f}s")
+        if self.error is not None:
+            lines.append(f"  FAILED:     {type(self.error).__name__}: {self.error}")
+        lines.append(rule)
+        return "\n".join(lines)
+
+
+def _n(value: int | None) -> str:
+    return "-" if value is None else f"{value:,}"
+
+
+# --------------------------------------------------------------------------- #
+# Stages — each returns (rows_in, rows_out, detail)
+# --------------------------------------------------------------------------- #
+
+
+def _bronze(conn: Connection) -> tuple[int, int, str]:
+    """Ingest the CSV. Re-running inserts nothing: the natural key conflicts."""
+    result = bronze.ingest(conn)
+    return (
+        result.rows_read,
+        result.rows_inserted,
+        f"inserted={result.rows_inserted} already_present={result.rows_skipped} "
+        f"malformed={result.malformed} table_total={bronze.count(conn)}",
+    )
+
+
+def _silver(conn: Connection) -> tuple[int, int, str]:
+    """Rebuild silver from bronze. TRUNCATE + INSERT in one transaction."""
+    result = silver.load(conn)
+    return (
+        result.rows_in,
+        result.rows_out,
+        f"flagged={result.flagged_rows} clean={result.clean_rows}",
+    )
+
+
+def _gold(conn: Connection) -> tuple[int, int, str]:
+    """Apply the three view definitions and verify their coverage."""
+    result = gold.build(conn)
+    return result.rows_in, result.rows_out, result.detail
+
+
+def check_grain(conn: Connection) -> str:
+    """THE HARD GATE. Returns a one-line verdict, or raises GrainViolation.
+
+    Deliberately duplicated with the identical check inside `silver.load`. That
+    one runs pre-commit and rolls the load back; this one is the orchestrator
+    satisfying itself, independently, that what is on disk right now is sound
+    before it lets gold read it. They can be reached separately — `--stage gold`
+    against a database somebody hand-edited runs this and not the other — and a
+    gate that only fires on the happy path is not a gate.
+    """
+    bronze_rows = silver.bronze_count(conn)
+    silver_rows = silver.count(conn)
+    if bronze_rows != silver_rows:
+        raise GrainViolation(
+            f"bronze has {bronze_rows:,} rows, silver has {silver_rows:,}. Silver is "
+            f"one row per bronze row by definition, so the transform dropped or "
+            f"duplicated rows. GOLD WAS NOT REBUILT — it still reflects the last "
+            f"silver load that was known good."
+        )
+    return f"bronze {bronze_rows:,} == silver {silver_rows:,}  OK"
+
+
+# --------------------------------------------------------------------------- #
+# The pipeline
+# --------------------------------------------------------------------------- #
+
+
+def run_pipeline(conn: Connection, stages: Sequence[str] = STAGES) -> PipelineReport:
+    """bronze -> silver -> gold. This function is the pipeline; read it as one."""
+    wanted = tuple(s for s in STAGES if s in set(stages))
+    report = PipelineReport(requested=wanted)
+
+    db.apply_schema(conn)
+    try:
+        if "bronze" in wanted:
+            _timed(report, "bronze", _bronze, conn)
+
+        if "silver" in wanted:
+            _timed(report, "silver", _silver, conn)
+
+        # The gate guards the boundary, so it runs whenever either side of that
+        # boundary is in play — after a silver load, and before gold reads it.
+        if {"silver", "gold"} & set(wanted):
+            report.gate = check_grain(conn)
+
+        if "gold" in wanted:
+            _timed(report, "gold", _gold, conn)
+
+    except Exception as exc:
+        log.error("pipeline FAILED: %s", exc)
+        return report.finish(exc)
+
+    return report.finish()
+
+
+def _timed(
+    report: PipelineReport,
+    name: str,
+    fn: Callable[[Connection], tuple[int, int, str]],
+    conn: Connection,
+) -> None:
+    """Run one stage, timing it and recording it whether it succeeds or not."""
+    log.info("stage %s: starting", name)
+    start = time.perf_counter()
+    try:
+        rows_in, rows_out, detail = fn(conn)
+    except Exception as exc:
+        elapsed = time.perf_counter() - start
+        report.add(
+            StageReport(name, "failed", None, None, elapsed, f"{type(exc).__name__}: {exc}")
+        )
+        raise
+    elapsed = time.perf_counter() - start
+    log.info(
+        "stage %s: ok — %s rows in, %s rows out, %.2fs", name, rows_in, rows_out, elapsed
+    )
+    report.add(StageReport(name, "ok", rows_in, rows_out, elapsed, detail))
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+
+
+def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="python -m pipeline.run",
+        description="Run the medallion pipeline: bronze -> silver -> gold.",
+    )
+    parser.add_argument(
+        "--stage",
+        choices=STAGES,
+        help="run exactly one stage instead of all three",
+    )
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+    )
+    return parser.parse_args(list(argv) if argv is not None else None)
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    """Exit 0 on success, 1 on any failure. Never raises past this frame."""
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format="%(levelname)-7s %(name)s: %(message)s",
+    )
+
+    stages = (args.stage,) if args.stage else STAGES
+    conn = db.connect()
+    try:
+        report = run_pipeline(conn, stages)
+    finally:
+        conn.close()
+
+    print(report.render())
+    return 0 if report.ok else 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

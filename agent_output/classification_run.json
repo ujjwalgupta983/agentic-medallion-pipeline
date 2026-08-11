@@ -10,3 +10,34 @@
   "off_enum": [],
   "missing": []
 }
+
+
+
+You are the critique and reviewer for this whole project this is really a critical project and you need to score this for a Senior AI Engineer Role Person,  you need to analyze the overall project, review the overall code, prompts for the agents + optimizations we can do + rate our pipeline with this:
+ ## Evaluation Criteria
+| Area | What we're looking for |
+|---|---|
+| **Medallion design** | Clean layer separation, lineage tracking, idempotency |
+| **Agent usefulness** | Does the agent actually save time vs. doing it manually? We value honesty over impressiveness. |
+| **Prompt engineering** | Quality of instructions to the LLM — context provided, output format constraints, guardrails |
+| **Cost and scale thinking** | How would this work on 10M rows? What would you batch, cache, or skip? |
+| **Tradeoff awareness** | Where agents added real value, where they didn't, and what changes at production scale |
+| **Code quality** | Clean, readable, minimal. No over-engineering. |
+ 
+
+Also check if we can also add:
+
+## Good to have
+
+These are not required for the take-home, but we love to see thoughtful touches:
+
+- **Data lineage** — end-to-end traceability from source through bronze, silver, and gold (who/what/when for each transformation).
+- **Metadata auto-tagging at landing** — automatic classification or tagging of datasets and columns as they land in bronze (e.g., sensitivity, domain, PII hints).
+- **Cross-source reconciliation and dimensional model recommendation** — checks across inputs for consistency, and suggested star/snowflake-style models or conformed dimensions aligned to the business.
+- **Agent evaluation harness** — a small, repeatable test set and scoring rubric to compare agent outputs (accuracy, format compliance, latency, cost) before promoting prompt/tool changes.
+- **Human-in-the-loop approval gates** — explicit checkpoints where high-risk agent suggestions (schema changes, destructive transforms, major recategorizations) require review before execution.
+- **Incremental + backfill strategy** — clear handling for late-arriving records, replay windows, and deterministic reprocessing without double counting.
+- **Observability and SLA thinking** — pipeline + agent metrics (row counts, null deltas, failure rates, token/cost usage) with basic alerting thresholds.
+
+
+Create a separate PR with comments and what we can improve and optimize in the current implementation.

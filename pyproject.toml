@@ -24,5 +24,7 @@ packages = ["src/pipeline"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+# "." so tests can import `analysis`, which lives at the repo root rather than
+# under src/ — it is a standalone report, not part of the pipeline package.
+pythonpath = ["src", "."]
 markers = ["integration: needs a running Postgres (deselect with '-m \"not integration\"')"]
