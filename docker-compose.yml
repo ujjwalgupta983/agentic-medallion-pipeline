@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: turgon-postgres
+    environment:
+      POSTGRES_USER: turgon
+      POSTGRES_PASSWORD: turgon
+      POSTGRES_DB: tickets
+    ports:
+      # Non-default host port so this never collides with a local Postgres or
+      # another project's container. Override with TURGON_PG_PORT if 5434 is taken.
+      - "${TURGON_PG_PORT:-5434}:5432"
+    volumes:
+      - turgon-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U turgon -d tickets"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  turgon-pgdata:
