@@ -4,4 +4,4 @@ __pycache__/
 .pytest_cache/
 .env
 uv.lock
-agent_output/
+agent_output/*.log
