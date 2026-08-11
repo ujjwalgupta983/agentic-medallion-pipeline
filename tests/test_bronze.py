@@ -59,6 +59,28 @@ def test_wrong_field_count_is_flagged_not_padded(tmp_path):
     assert len(out) == 1 and out[0].malformed and out[0].content == {}
 
 
+def test_malformed_line_keeps_its_values(tmp_path):
+    """A malformed line cannot be keyed by name — but its values must survive.
+
+    The first version of this layer flagged the line and discarded the fields,
+    which meant the no-data-loss layer lost data on exactly the rows most likely
+    to need investigating. They are kept positionally, which is all the structure
+    a malformed line actually has.
+    """
+    f = tmp_path / "ragged.csv"
+    f.write_text(",".join(E) + "\nTKT-1,2024-01-01,extra,bits\n")
+    row = next(bronze.read_rows(f))
+    assert row.malformed
+    assert row.raw_fields == ("TKT-1", "2024-01-01", "extra", "bits")
+
+
+def test_wellformed_rows_carry_no_raw_fields(tmp_path):
+    """raw_fields is the malformed-only escape hatch, not a second copy of
+    every row — duplicating content would double the table for nothing."""
+    rows = list(bronze.read_rows(DATA_FILE))
+    assert all(r.raw_fields == () for r in rows[:200])
+
+
 def test_bom_does_not_look_like_a_rename(tmp_path):
     """A UTF-8 BOM would otherwise attach to the first column name and be
     reported as a rename of `ticket_id`. utf-8-sig strips it."""
@@ -382,9 +404,41 @@ def test_metadata_is_populated(conn):
                WHERE record_metadata ->> 'source_file' IS NULL
                   OR record_metadata ->> 'ingested_at' IS NULL
                   OR length(record_metadata ->> 'row_hash') <> 64
-                  OR jsonb_array_length(record_metadata -> 'columns') <> 13"""
+                  OR length(record_metadata ->> 'content_hash') <> 64"""
         )
         assert cur.fetchone()[0] == 0
+
+
+@pytest.mark.integration
+def test_header_is_recorded_only_when_it_deviates(conn):
+    """The header is a property of the FILE. Writing it on every row cost 1.8 MB
+    to store one distinct value 10,280 times — more than record_content itself.
+    The contract lives in version-controlled code, so only the deviation is
+    worth persisting."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM bronze.raw_tickets WHERE record_metadata ? 'columns'"
+        )
+        assert cur.fetchone()[0] == 0, "no drift in this file, so no header stored"
+        cur.execute(
+            "SELECT count(*) FROM bronze.raw_tickets WHERE record_metadata ? 'drift'"
+        )
+        assert cur.fetchone()[0] == 0
+
+
+@pytest.mark.integration
+def test_only_the_primary_key_is_indexed(conn):
+    """Two secondary indexes were dropped after pg_stat_user_indexes reported
+    idx_scan = 0 for both, against 143,942 scans on the PK. They were 8.1 MB of
+    an 18 MB table. Asserting their absence stops them creeping back on a plausible
+    argument rather than a measured need."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT indexname FROM pg_indexes "
+            "WHERE schemaname='bronze' AND tablename='raw_tickets'"
+        )
+        names = {r[0] for r in cur.fetchall()}
+    assert names == {"raw_tickets_pkey"}, f"unexpected indexes: {names}"
 
 
 @pytest.mark.integration
@@ -397,3 +451,45 @@ def test_run_was_logged(conn):
         status, rows_in = cur.fetchone()
     assert status == "ok"
     assert rows_in == EXPECTED_ROWS
+
+
+# --------------------------------------------------------------------------- #
+# run_stage failure semantics
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.integration
+def test_failed_stage_does_not_commit_partial_work(conn):
+    """A stage that dies halfway must leave NOTHING behind.
+
+    The original implementation committed inside the failure handler, which also
+    committed whatever the failing stage had already written — a half-built table
+    plus a run row saying 'failed'. That is the worst of both: the log says it
+    failed while the data claims otherwise.
+    """
+    from pipeline import db as dbmod
+
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE IF NOT EXISTS probe_partial (v INT)")
+        cur.execute("TRUNCATE probe_partial")
+    conn.commit()
+
+    with pytest.raises(RuntimeError):
+        with dbmod.run_stage(conn, "probe"):
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO probe_partial VALUES (1), (2), (3)")
+            raise RuntimeError("halfway")
+
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM probe_partial")
+        rows = cur.fetchone()[0]
+        cur.execute(
+            "SELECT status FROM public.pipeline_runs WHERE stage='probe' "
+            "ORDER BY run_id DESC LIMIT 1"
+        )
+        status = cur.fetchone()[0]
+        cur.execute("DROP TABLE probe_partial")
+    conn.commit()
+
+    assert rows == 0, "partial work was committed by the failure handler"
+    assert status == "failed", "the failure itself must still be recorded"

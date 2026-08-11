@@ -57,16 +57,22 @@ CREATE TABLE IF NOT EXISTS bronze.raw_tickets (
     PRIMARY KEY (source_file, source_row)
 );
 
--- Content-drift detector, not a key: a future file could legitimately contain
--- two byte-identical rows, so this must not be unique.
-CREATE INDEX IF NOT EXISTS idx_raw_tickets_row_hash
-    ON bronze.raw_tickets ((record_metadata ->> 'row_hash'));
-
--- Makes `WHERE record_content ? 'some_new_column'` and containment queries fast.
--- Immaterial at 10k rows; the reason it is here is that finding which rows carry
--- a drifted column is the first question anyone asks after a drift event.
-CREATE INDEX IF NOT EXISTS idx_raw_tickets_content
-    ON bronze.raw_tickets USING GIN (record_content);
+-- NO SECONDARY INDEXES, deliberately.
+--
+-- There were two — a row_hash index for content-drift detection and a GIN index
+-- on record_content for "which rows carry the new column". Both were built on a
+-- plausible argument and neither was ever used: pg_stat_user_indexes reported
+-- idx_scan = 0 for both, against 143,942 scans on the primary key. Together they
+-- were 8.1 MB of an 18 MB table — the GIN index alone was nearly twice the size
+-- of the entire silver layer.
+--
+-- The reason to drop them is not the bytes, which are irrelevant at this size.
+-- It is that they were speculative: the questions they answer are asked *after*
+-- a drift event, and on 10,280 rows either index rebuilds in seconds at that
+-- point. Flip condition: build them when a real query needs one, or past roughly
+-- 10M rows where the rebuild stops being free.
+DROP INDEX IF EXISTS bronze.idx_raw_tickets_row_hash;
+DROP INDEX IF EXISTS bronze.idx_raw_tickets_content;
 
 -- ---------------------------------------------------------------------------
 -- The thirteen known columns, projected.

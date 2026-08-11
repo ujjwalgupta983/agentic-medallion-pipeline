@@ -49,6 +49,15 @@ def run_stage(conn: Connection, stage: str) -> Iterator[dict[str, Any]]:
     try:
         yield stats
     except Exception as exc:
+        # ROLL BACK FIRST. Without this, the commit below would also commit
+        # whatever partial work the failing stage had already written — so a
+        # stage that died halfway through leaves a half-built table behind AND
+        # a row saying 'failed', which is the worst of both: the run log tells
+        # you it failed while the data claims otherwise.
+        #
+        # Found by the silver author, who verified it has teeth: removing the
+        # equivalent guard there left silver holding 100 rows instead of 10,280.
+        conn.rollback()
         with conn.cursor() as cur:
             cur.execute(
                 "UPDATE public.pipeline_runs SET status='failed', finished_at=now(), "

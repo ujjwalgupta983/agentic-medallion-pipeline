@@ -173,6 +173,12 @@ class BronzeRow:
     row_hash: str  # over the KNOWN columns only — comparable across deliveries
     content_hash: str  # over everything that arrived — exact
     malformed: bool = False
+    # Populated ONLY for malformed lines. A row whose field count doesn't match
+    # the header can't be keyed by name, but its values must not be thrown away:
+    # discarding them would mean the no-data-loss layer loses data on exactly the
+    # rows most likely to matter. Kept as a positional list, which is all the
+    # structure a malformed line actually has.
+    raw_fields: tuple[str, ...] = ()
 
 
 @dataclass
@@ -240,12 +246,16 @@ def read_rows(path: Path | None = None) -> Iterator[BronzeRow]:
         for line_no, raw in enumerate(reader, start=1):
             if len(raw) != len(keys):
                 log.warning(
-                    "line %d: expected %d fields, found %d — stored as malformed",
+                    "line %d: expected %d fields, found %d — kept verbatim as malformed",
                     line_no,
                     len(keys),
                     len(raw),
                 )
-                yield BronzeRow(line_no, {}, "", "", malformed=True)
+                # Content stays empty — the line can't be keyed by name — but the
+                # values are preserved positionally so nothing is lost.
+                yield BronzeRow(
+                    line_no, {}, "", "", malformed=True, raw_fields=tuple(raw)
+                )
                 continue
             content = dict(zip(keys, raw))
             yield BronzeRow(
@@ -316,14 +326,20 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
                 "ingested_at": ingested_at,
                 "row_hash": row.row_hash,
                 "content_hash": row.content_hash,
-                "columns": list(header),  # ordered, duplicates preserved
-                "field_count": len(header),
             }
+            # The header is a property of the FILE, not of the row. Writing it on
+            # every row cost 1.8 MB to record one distinct value 10,280 times —
+            # more than record_content itself. Record the DEVIATION instead: the
+            # contract lives in version-controlled code, so what's worth storing
+            # is where a delivery departed from it.
             if drift is not None:
                 meta["drift"] = {"kind": drift.kind, "severity": drift.severity}
+                meta["columns"] = list(header)  # ordered, duplicates preserved
             if row.malformed:
                 malformed += 1
                 meta["malformed"] = True
+                meta["raw_fields"] = list(row.raw_fields)
+                meta["field_count"] = len(row.raw_fields)
             else:
                 hashes.add(row.row_hash)
 
