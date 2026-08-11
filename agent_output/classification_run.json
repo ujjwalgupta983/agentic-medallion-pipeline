@@ -1,0 +1,12 @@
+{
+  "model": "google/gemma-4-26b-a4b-it:free",
+  "labels_total": 70,
+  "decided_by_code": 39,
+  "decided_by_model": 31,
+  "agent_share": 0.443,
+  "prompt_tokens": 921,
+  "completion_tokens": 770,
+  "seconds": 42.8,
+  "off_enum": [],
+  "missing": []
+}
