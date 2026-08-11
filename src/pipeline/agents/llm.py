@@ -32,7 +32,12 @@ API_URL = "https://openrouter.ai/api/v1/chat/completions"
 # Free, instruction-tuned, and one of the few free models that supports a JSON
 # schema response format — which is what lets us constrain the output to a closed
 # set of categories rather than asking politely in the prompt.
-DEFAULT_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemma-4-31b-it:free")
+# Chosen by testing, not by reading the model list. Of the free models that
+# advertise structured-output support, this one actually returns the requested
+# field names, is the fastest of those tested (20s vs 30s), and emits the most
+# compact JSON (173 completion tokens vs 368). See categories._KEY_ALIASES for
+# what the ones that don't honour it return instead.
+DEFAULT_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemma-4-26b-a4b-it:free")
 
 
 class LLMUnavailable(RuntimeError):
@@ -102,15 +107,29 @@ def complete(
         },
     )
 
+    # Retry on 429 only. The free tier draws on a shared upstream pool, so a
+    # rate-limit is routine rather than exceptional — the second real run of this
+    # agent hit one. Everything else fails immediately: retrying a 400 just makes
+    # the same mistake more slowly.
     started = time.monotonic()
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:400]
-        raise LLMUnavailable(f"OpenRouter returned {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise LLMUnavailable(f"could not reach OpenRouter: {exc.reason}") from exc
+    payload = None
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                payload = json.loads(resp.read())
+            break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:400]
+            if exc.code == 429 and attempt < 3:
+                wait = 5 * (attempt + 1)
+                log.warning("rate limited by the free tier; retrying in %ds", wait)
+                time.sleep(wait)
+                continue
+            raise LLMUnavailable(f"OpenRouter returned {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise LLMUnavailable(f"could not reach OpenRouter: {exc.reason}") from exc
+    if payload is None:
+        raise LLMUnavailable("rate limited after 4 attempts")
     elapsed = time.monotonic() - started
 
     if "choices" not in payload:

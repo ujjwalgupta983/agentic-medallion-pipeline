@@ -36,7 +36,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from pipeline.agents import llm
+from pipeline.agents import llm, prompts
 from pipeline.config import ROOT
 
 log = logging.getLogger(__name__)
@@ -112,12 +112,7 @@ def split(labels: list[str]) -> tuple[dict[str, str], list[str]]:
 # The model call
 # --------------------------------------------------------------------------- #
 
-_SYSTEM = (
-    "You classify facility-maintenance ticket categories. "
-    "You answer only with the JSON described, and only with categories from the "
-    "list you are given. If a value is not a category at all, say so using the "
-    "escape hatches rather than guessing a plausible one."
-)
+PROMPT_NAME = "classify_categories"
 
 _SCHEMA = {
     "type": "object",
@@ -143,36 +138,43 @@ _SCHEMA = {
 
 
 def build_prompt(labels: list[tuple[str, int]]) -> str:
-    """labels: (raw_value, ticket_count) — the count signals which matter."""
+    """Render the user prompt from prompts/classify_categories.md.
+
+    labels: (raw_value, ticket_count) — the count tells the model which values
+    carry weight, so a doubtful call on 276 tickets gets more care than one on 1.
+    """
     listing = "\n".join(f"  {v!r}  ({n} tickets)" for v, n in labels)
-    return f"""These are values from the `category` column of a facility-maintenance
-ticket system. Map each to exactly one canonical category.
+    return prompts.load(PROMPT_NAME).render(count=len(labels), listing=listing)
 
-CANONICAL CATEGORIES — you may not invent others:
-  HVAC             heating, ventilation, air conditioning, temperature
-  PLUMBING         water, pipes, leaks, drains, restroom fixtures
-  ELECTRICAL       power, wiring, lighting, outlets
-  PEST             insects, rodents, extermination
-  FIRE_SAFETY      alarms, sprinklers, extinguishers, emergency egress
-  ELEVATOR         elevators, lifts, escalators
-  CLEANING         janitorial, housekeeping, waste
-  IT_NETWORK       computers, wifi, connectivity, phones
-  SECURITY         cameras, guards, alarms against intrusion
-  ACCESS_CONTROL   badges, key cards, door access
-  GENERAL          genuine catch-alls for building maintenance
 
-ESCAPE HATCHES — prefer these over a confident guess:
-  UNKNOWN          the value is a missing-data marker, not a category
-  TEST             the value is leaked test data
-  MISLANDED        the value is a ticket DESCRIPTION that ended up in the
-                   category column by mistake, not a category name
+# Free models honour a JSON schema inconsistently, and the failure is quiet: the
+# reply parses as valid JSON but uses the model's own field names, so a strict
+# reader drops every row as "a label we did not ask about" and reports zero
+# mappings with zero enum violations. That is exactly what happened on the first
+# real run — 0 of 31, no errors. Measured across free models on the same prompt:
+#
+#   nvidia/nemotron-3-super-120b   raw_value / canonical   honoured
+#   google/gemma-4-26b-a4b-it      raw_value / canonical   honoured
+#   openai/gpt-oss-20b             value / category        ignored, bare array
+#
+# So "supports structured_outputs" in the provider's metadata means the parameter
+# is accepted, not that the output conforms. Accepting the common aliases costs
+# three lines and turns a silent zero into a working answer.
+_KEY_ALIASES = {
+    "value": "raw_value",
+    "raw": "raw_value",
+    "label": "raw_value",
+    "input": "raw_value",
+    "category": "canonical",
+    "canonical_category": "canonical",
+    "mapped_to": "canonical",
+    "explanation": "reason",
+    "rationale": "reason",
+}
 
-VALUES TO MAP ({len(labels)}):
-{listing}
 
-Return one entry per value, with a short reason. For anything where a
-reasonable person could disagree, set confidence below 0.9 so a human reviews it.
-"""
+def _normalise_keys(entry: dict) -> dict:
+    return {_KEY_ALIASES.get(k, k): v for k, v in entry.items()}
 
 
 @dataclass
@@ -187,6 +189,7 @@ class ClassificationRun:
     seconds: float = 0.0
     off_enum: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    prompt_version: int = 0
 
     @property
     def total(self) -> int:
@@ -203,9 +206,11 @@ def classify(labels: list[tuple[str, int]], *, model: str | None = None) -> Clas
     if not labels:
         return run
 
+    prompt = prompts.load(PROMPT_NAME)
     completion = llm.complete(
-        build_prompt(labels), system=_SYSTEM, schema=_SCHEMA, model=model
+        build_prompt(labels), system=prompt.system, schema=_SCHEMA, model=model
     )
+    run.prompt_version = prompt.version
     run.model = completion.model
     run.prompt_tokens = completion.prompt_tokens
     run.completion_tokens = completion.completion_tokens
@@ -216,6 +221,7 @@ def classify(labels: list[tuple[str, int]], *, model: str | None = None) -> Clas
 
     asked = {v for v, _ in labels}
     for entry in entries:
+        entry = _normalise_keys(entry)
         raw = entry.get("raw_value")
         canonical = entry.get("canonical")
         if raw not in asked:
@@ -319,6 +325,7 @@ def run(model: str | None = None) -> ClassificationRun:
         json.dumps(
             {
                 "model": result.model,
+                "prompt_version": result.prompt_version,
                 "labels_total": len(labels),
                 "decided_by_code": len(result.decided_by_code),
                 "decided_by_model": len(result.decided_by_model),

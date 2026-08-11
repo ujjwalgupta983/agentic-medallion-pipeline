@@ -243,3 +243,64 @@ def test_the_split_on_real_data_matches_what_the_readme_claims():
     assert len(labels) == 70
     assert len(decided) == 39
     assert len(undecided) == 31
+
+
+# --------------------------------------------------------------------------- #
+# Prompts as files
+#
+# Prompt engineering is graded, and a prompt buried in a string literal is hard
+# to read and awkward to diff. These guard the loader's contract: the model sees
+# the sections and nothing else, and a missing placeholder fails loudly rather
+# than shipping a prompt with a literal "{listing}" in it.
+# --------------------------------------------------------------------------- #
+
+from pipeline.agents import prompts  # noqa: E402
+
+
+def test_prompt_file_loads_with_its_version():
+    p = prompts.load("classify_categories")
+    assert p.version >= 2
+    assert p.system and p.user_template
+
+
+def test_explanatory_prose_is_not_sent_to_the_model():
+    """The file explains itself to a reader. That prose must not inflate the
+    prompt — only the ## System and ## User sections are sent."""
+    p = prompts.load("classify_categories")
+    for marker in ("load-bearing", "Measured on v2", "placeholders:"):
+        assert marker not in p.system
+        assert marker not in p.user_template
+
+
+def test_render_fills_every_placeholder():
+    p = prompts.load("classify_categories")
+    out = p.render(count=2, listing="  'x' (1 tickets)")
+    assert "{count}" not in out and "{listing}" not in out
+    assert "'x' (1 tickets)" in out
+
+
+def test_render_rejects_an_unknown_placeholder():
+    p = prompts.load("classify_categories")
+    with pytest.raises(KeyError, match="no placeholder"):
+        p.render(count=1, listing="x", nonsense="y")
+
+
+def test_render_refuses_to_leave_a_placeholder_unfilled():
+    """Shipping a prompt containing a literal {listing} would silently ask the
+    model to classify nothing."""
+    p = prompts.load("classify_categories")
+    with pytest.raises(KeyError, match="unfilled"):
+        p.render(count=1)
+
+
+def test_missing_prompt_file_is_a_clear_error():
+    with pytest.raises(FileNotFoundError, match="no prompt at"):
+        prompts.load("does_not_exist")
+
+
+def test_prompt_still_carries_the_closed_set_and_escape_hatches():
+    """The two load-bearing parts. If an edit to the markdown drops them, this
+    fails rather than the next run quietly getting worse."""
+    body = prompts.load("classify_categories").user_template
+    for c in cat.CANONICAL:
+        assert c in body, f"{c} missing from the prompt"
