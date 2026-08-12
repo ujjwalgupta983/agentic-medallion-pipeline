@@ -57,6 +57,13 @@ past roughly 10M rows where the rebuild stops being free.
 
 ## Column tags — what it looks like
 
+**Opt-in, not part of `make run`.** It writes 13 rows and costs roughly 0.5s of what would
+otherwise be a 1.3s pipeline, and nothing in `src/`, `sql/` or `analysis/` reads those rows — only
+tests do. Paying a quarter of every load for data with no consumer is the speculative complexity
+this repo argues against elsewhere, so it runs on request (`make tags`, or
+`--stage column_tags`) and keeps its place between landing and silver for the day something
+consumes it. Flip condition: the first reader.
+
 A stage between bronze and silver that writes `bronze.column_tags`: one row per
 `(source_file, column_name)`, carrying `inferred_type`, `pii_hint`, `sensitivity`,
 `distinct_estimate`, `confidence`, `evidence` and `tagged_by ∈ {shape_rule, model, human}`.
@@ -91,7 +98,7 @@ everything: **a bad field is blanked and named in `quality_flags`; the row survi
 an unparseable date still counts in cost totals.
 
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — that is what makes 491 of the 693 tests run without Postgres. Two of the 22 columns are
+database** — that is what makes 494 of the 696 tests run without Postgres. Two of the 22 columns are
 not its business: `transformed_at` and `run_id` are properties of the *write*, attached at the write.
 
 **Lineage reaches the row, not just the file.** `silver.tickets.run_id` is a foreign key to
@@ -140,6 +147,31 @@ noise** — measured, two consecutive runs over the same source give `differing 
 so the run-over-run noise floor is exactly zero. It warns and never fails: the grain gate fails the
 build because bronze ≠ silver has no legitimate reading, whereas a 25% move in `cost_invalid` looks
 identical whether the source changed its sentinel or the transform regressed.
+
+**Three alternatives were rejected, each because it needs run history this repo does not have.**
+`silver.py` points here rather than carrying the argument inline.
+
+| Rejected | Why | Flip condition |
+|---|---|---|
+| A per-flag threshold table | Right in principle, indefensible today — eleven numbers fitted to no history are eleven guesses wearing more precision than one | ~30 recorded runs to fit them to |
+| An absolute row floor ("ignore moves under N rows") to quiet the small flags | On this vocabulary it would silence exactly the flags whose small counts make them informative — `category_unmapped` is 5 rows and is the one that matters | The first time a small flag warns twice and nobody acts |
+| A Poisson or chi-square test per flag instead of a flat percentage | The correct answer. It needs a variance estimated from history | The same ~30 runs |
+
+The measurement behind 0.20, reproducible:
+
+```sql
+-- after: uv run python -m pipeline.run && uv run python -m pipeline.run
+SELECT count(*) FILTER (WHERE a.rows_flagged <> b.rows_flagged) AS differing,
+       count(*)                                                AS compared
+  FROM public.pipeline_run_flags a
+  JOIN public.pipeline_run_flags b USING (flag)
+ WHERE a.run_id = (SELECT min(run_id) FROM public.pipeline_run_flags)
+   AND b.run_id = (SELECT max(run_id) FROM public.pipeline_run_flags);
+-- differing = 0, compared = 11
+```
+
+At 20% the eleven flags span `sla_invalid` needing 827 rows to move and `category_unmapped`
+needing 2.
 
 ---
 

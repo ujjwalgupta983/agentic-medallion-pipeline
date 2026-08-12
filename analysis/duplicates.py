@@ -970,6 +970,7 @@ def render(r: Analysis) -> None:
     _render_comparison(r)
     _render_power(r)
     _render_pointers(r)
+    _render_pointer_targets(r)
     _render_control(r)
     _render_templates(r)
     _render_verdict(r)
@@ -1135,6 +1136,16 @@ def _render_pointers(r: Analysis) -> None:
     print("  exactly where genuine duplicates belong. It is measured, not assumed,")
     print("  because the conclusion inverts on it.)")
 
+
+def _render_pointer_targets(r: Analysis) -> None:
+    """The second half of section 4: WHO the pointers land on, and the merge cost.
+
+    Split from _render_pointers because the two halves answer different questions
+    — how the target is chosen, then what choosing it that way implies — and
+    because one 57-statement function tripped the PLR0915 limit this repo now
+    enforces. The section heading stays in the first half; this continues it.
+    """
+    p = r.pointers
     print()
     twice, thrice = expected_repeat_parents(len(r.claims), p.universe)
     print(f"  distinct parents referenced            {p.distinct_parents:>7,}")

@@ -383,9 +383,7 @@ def test_note_classifier_order_the_catch_all_must_be_last(raw_rows):
         # The catch-all hoisted above the duplicate rule — the exact mistake.
         if note is None or not note.strip():
             return None
-        if tf._UNRESOLVED_RE.search(note):
-            return False
-        return True
+        return not tf._UNRESOLVED_RE.search(note)
 
     notes = [r["resolution_notes"] for r in raw_rows]
     correct = sum(1 for n in notes if tf.classify_resolution(n) is True)
@@ -697,7 +695,7 @@ def test_priority_is_a_dict_not_a_model():
     evaluation set. Knowing where NOT to use the model is the skill.
     """
     assert isinstance(tf.PRIORITY_MAP, dict)
-    assert tf.PRIORITY_CANONICAL == {"CRITICAL", "HIGH", "MEDIUM", "LOW", "NORMAL"}
+    assert {"CRITICAL", "HIGH", "MEDIUM", "LOW", "NORMAL"} == tf.PRIORITY_CANONICAL
 
 
 def test_priority_counts_after_transform(silver):

@@ -38,8 +38,21 @@ line-length = 100
 # A useful spine rather than a maximal one: pyflakes (F) and pycodestyle (E, W)
 # for real defects and layout, isort (I) for import order, bugbear (B) for the
 # traps that are legal Python but almost never intended, comprehensions (C4),
-# and pyupgrade (UP) to keep the 3.12 floor honest.
-select = ["F", "E", "W", "I", "B", "C4", "UP"]
+# pyupgrade (UP) to keep the 3.12 floor honest, and simplify (SIM).
+#
+# C901 and the PLR limits are STRUCTURE, and they are here for the same reason
+# ruff itself is: this repo argued that discipline without enforcement leaves
+# points on the table, and "our functions are small" was taste until something
+# gated it. Measured before enabling them, so the bar is the code's own: 203
+# functions with a median of 12 lines, and only three exceeded any limit.
+select = ["F", "E", "W", "I", "B", "C4", "UP", "SIM", "C901", "PLR0912", "PLR0915"]
+#
+# PLR0913 (too many arguments) was tried and removed, which is worth more than
+# never having tried it: it fired six times and all six were legitimate —
+# `llm.complete` takes one positional and six KEYWORD-ONLY options with defaults,
+# and the rest are test builders. Keeping it would have meant six `noqa`s, and a
+# rule that only ever fires on false positives is noise wearing the costume of
+# enforcement. It counts parameters, not complexity; C901 counts complexity.
 ignore = [
     # Every zip() here already has equal-length operands: bronze.py and
     # duplicates.py guard explicitly (a field-count mismatch is diverted to the

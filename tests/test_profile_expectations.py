@@ -740,7 +740,7 @@ def test_the_token_ceiling_is_still_three_times_the_longest_reply_on_record():
         f"{labels['labels_total']} labels and {labels['completion_tokens']} tokens"
     )
     longest = max(rules["completion_tokens"], labels["completion_tokens"])
-    assert llm.DEFAULT_MAX_TOKENS >= 3 * longest, (
+    assert 3 * longest <= llm.DEFAULT_MAX_TOKENS, (
         "src/pipeline/agents/llm.py, above DEFAULT_MAX_TOKENS: '4096 is 3x the larger of "
         f"the two' — {llm.DEFAULT_MAX_TOKENS} is now only "
         f"{llm.DEFAULT_MAX_TOKENS / longest:.1f}x the longest recorded reply ({longest})"

@@ -292,12 +292,13 @@ def _synthetic_world(n_duplicates: int = 400, n_noise: int = 2_000):
     # The noise has to be genuinely varied, or the baseline is inflated by the
     # test's own boilerplate and the comparison flatters itself. Sampled from a
     # wide vocabulary with a fixed seed rather than templated off the index.
-    vocabulary = (
-        "leak drain vent filter alarm siren cable switch panel lock hinge glass "
-        "carpet ceiling window radiator boiler pump valve sensor camera printer "
-        "kettle fridge chair desk locker gate ramp lamp bulb socket fuse duct "
-        "spill odour damp mould rodent ant wasp fly noise draught heat cold"
-    ).split()
+    vocabulary = [
+        "leak", "drain", "vent", "filter", "alarm", "siren", "cable", "switch", "panel",
+        "lock", "hinge", "glass", "carpet", "ceiling", "window", "radiator", "boiler", "pump",
+        "valve", "sensor", "camera", "printer", "kettle", "fridge", "chair", "desk", "locker",
+        "gate", "ramp", "lamp", "bulb", "socket", "fuse", "duct", "spill", "odour", "damp",
+        "mould", "rodent", "ant", "wasp", "fly", "noise", "draught", "heat", "cold"
+    ]
     rng = random.Random(SEED)
     for j in range(n_noise):
         words = rng.sample(vocabulary, 6)

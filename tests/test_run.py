@@ -198,7 +198,9 @@ def gold_snapshot(conn):
 
 @integration
 def test_the_whole_pipeline_runs_and_reports_each_stage(idle):
-    report = run.run_pipeline(idle)
+    # run.STAGES, not the default: column_tags is opt-in (see run's docstring) and
+    # this test is about every stage working, not about which ones make run picks.
+    report = run.run_pipeline(idle, run.STAGES)
 
     assert report.ok
     assert [s.name for s in report.stages] == list(run.STAGES)
@@ -403,10 +405,15 @@ def test_make_run_succeeds_as_a_process(idle):
 
     assert result.returncode == 0, result.stderr[-4000:]
     assert "PIPELINE SUMMARY" in result.stdout
-    for stage in run.STAGES:
+    for stage in run.DEFAULT_STAGES:
         assert stage in result.stdout
     assert "grain gate" in result.stdout
     assert "FAILED" not in result.stdout
+
+    # And the opt-in stage is ABSENT, which is the whole point of it being opt-in:
+    # it costs ~0.5s of a ~1.4s run and nothing reads what it writes, so `make run`
+    # must not pay for it. `make tags` is how it runs.
+    assert "column_tags" not in result.stdout
 
 
 @integration
@@ -437,7 +444,7 @@ def test_every_stage_is_recorded_in_the_run_log(idle):
         cur.execute("SELECT coalesce(max(run_id), 0) FROM public.pipeline_runs")
         watermark = cur.fetchone()[0]
 
-    run.run_pipeline(idle)
+    run.run_pipeline(idle, run.STAGES)
 
     with idle.cursor() as cur:
         cur.execute(
@@ -464,3 +471,22 @@ def test_every_stage_is_recorded_in_the_run_log(idle):
         recorded = [r for r in rows if r[0] == stage]
         assert all(r[1] == "ok" for r in recorded), recorded
         assert all(r[2] is not None and r[3] is not None for r in recorded), recorded
+
+
+def test_the_opt_in_stage_is_requestable_but_not_default():
+    """column_tags is in STAGES and out of DEFAULT_STAGES, and both matter.
+
+    In STAGES because `--stage column_tags` and `make tags` must reach it, and
+    because the summary table orders rows by STAGES.index -- a stage missing from
+    that tuple would raise when it printed. Out of DEFAULT_STAGES because it costs
+    roughly 0.5s of a 1.4s run and nothing in src/, sql/ or analysis/ reads what
+    it writes; paying a quarter of every load for data with no consumer is the
+    speculative complexity this repo argues against elsewhere.
+
+    The last assertion is the one that would catch a careless edit: DEFAULT_STAGES
+    must stay in STAGES order, because that is what makes the summary sortable.
+    """
+    assert "column_tags" in run.STAGES
+    assert "column_tags" not in run.DEFAULT_STAGES
+    assert set(run.DEFAULT_STAGES) < set(run.STAGES)
+    assert [s for s in run.STAGES if s in run.DEFAULT_STAGES] == list(run.DEFAULT_STAGES)

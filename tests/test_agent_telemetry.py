@@ -438,19 +438,18 @@ def test_one_bad_artefact_in_a_batch_leaves_the_whole_batch_unloaded(clean, tmp_
 # --------------------------------------------------------------------------- #
 
 
-def test_a_committed_artefact_is_dated_by_git_and_says_so_on_the_row():
-    ran_at, source = telemetry.committed_at(CLASSIFICATION)
-    assert source == "git-commit"
+def test_a_committed_artefact_is_dated_by_the_commit_that_carries_it():
+    ran_at = telemetry.committed_at(CLASSIFICATION)
     assert ran_at is not None and ran_at.tzinfo is not None
 
 
 def test_an_artefact_git_cannot_vouch_for_has_no_run_time_at_all(tmp_path):
     """Not the date of the previous commit, which would be plausible and wrong."""
     artefact = write(tmp_path / "classification_run.json", a_classification_run())
-    assert telemetry.committed_at(artefact) == (None, None)
+    assert telemetry.committed_at(artefact) is None
 
     (run,), _ = telemetry.read_artefact(artefact)
-    assert (run.ran_at, run.ran_at_source) == (None, None)
+    assert run.ran_at is None
 
 
 # --------------------------------------------------------------------------- #
@@ -480,11 +479,10 @@ def _insert_known(conn):
         for i, (agent, kind, variant, billable, tin, tout, secs, ran_at) in enumerate(_KNOWN_ROWS):
             cur.execute(
                 "INSERT INTO public.agent_runs (agent, run_kind, variant, billable, "
-                "prompt_tokens, completion_tokens, seconds, ran_at, ran_at_source, "
+                "prompt_tokens, completion_tokens, seconds, ran_at, "
                 "source_artefact, record_locator, record_sha256) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (agent, kind, variant, billable, tin, tout, secs, ran_at,
-                 None if ran_at is None else "git-commit",
                  "tests/known.json", f"$[{i}]", f"sha{i}"),
             )
 
@@ -521,9 +519,9 @@ def test_the_rendered_summary_states_the_denominator_of_every_total_it_prints(cl
 
     assert "THIS MONTH (2026-08): 7 in + 3 out = 10 tokens over 1 billable run(s)" in report
     assert "3 of 4 billable run(s) recorded both token counts" in report
-    assert "1 run(s) are cassette REPLAYS and are excluded from every sum" in report
-    assert "1 run(s) sit in the (unknown) month bucket" in report
+    assert "Replays are excluded from every sum" in report
     assert "never committed do not appear here at all" in report
+    assert "bills one call twice" in report
 
 
 @pytest.mark.integration
@@ -533,7 +531,16 @@ def test_a_month_with_no_agent_run_says_so_instead_of_reporting_zero_tokens(clea
     assert "THIS MONTH (2026-12): no agent run is dated to this month." in report
 
 
-def test_no_currency_figure_is_printed_until_a_rate_arrives_with_its_source():
+def test_no_currency_figure_is_reported_anywhere_because_no_rate_is_committed():
+    """Tokens are stored; money is not, and there is no flag to render it either.
+
+    An earlier version of this module took --price-in/--price-out/--price-source
+    and rendered a USD column. Nobody ever passed them -- every artefact names a
+    `:free` model and no rate is committed in this repository -- so the flags,
+    the Price type and this test's other half were deleted. What survives is the
+    assertion that matters: no dollar figure appears, because the only defensible
+    one today is $0.00, which is indistinguishable from 'we do not know the rate'.
+    """
     row = telemetry.MonthRow(
         month=date(2026, 8, 1),
         agent="agent_a",
@@ -546,20 +553,6 @@ def test_no_currency_figure_is_printed_until_a_rate_arrives_with_its_source():
         total_tokens=3_000_000,
         seconds=1.0,
     )
-
-    unpriced = telemetry.render_summary([row], today=date(2026, 8, 12))
-    assert "NO CURRENCY FIGURE" in unpriced
-    assert "USD" not in unpriced
-
-    # The rate below is INVENTED for this test and its source string says so.
-    # Quoting a plausible-looking "openrouter.ai/models, read <date>" here would
-    # commit a price nobody read to the repository, which is the exact thing
-    # sql/agent_runs.sql refuses to store.
-    source = "a rate made up by this test; the point is that the source travels with it"
-    price = telemetry.Price(0.15, 0.60, source)
-    priced = telemetry.render_summary([row], today=date(2026, 8, 12), price=price)
-    assert source in priced
-    # 1M in at 0.15 + 2M out at 0.60 = 1.35 of whatever currency the source names,
-    # applied at render time and never stored on the row.
-    assert price.usd(row.prompt_tokens, row.completion_tokens) == pytest.approx(1.35)
-    assert "1.3500" in priced
+    report = telemetry.render_summary([row], today=date(2026, 8, 12))
+    assert "USD" not in report and "$" not in report
+    assert not hasattr(telemetry, "Price")

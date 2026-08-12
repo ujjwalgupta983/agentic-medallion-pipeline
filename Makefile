@@ -1,13 +1,13 @@
-.PHONY: up down run tags test test-all lint health agents agents-dry agent-cost quality \
-        quality-dry clean eval eval-live eval-ablation
+.PHONY: up down run tags test test-all coverage lint health agents agents-dry agent-cost \
+        quality quality-dry clean eval eval-live eval-ablation
 
 up:            ## start Postgres and wait for it to be healthy
 	docker compose up -d --wait
 
-run:           ## bronze -> column_tags -> silver -> gold
+run:           ## bronze -> silver -> gold
 	uv run python -m pipeline.run
 
-tags:          ## re-derive bronze.column_tags from what has landed (no key, no network)
+tags:          ## opt-in: derive bronze.column_tags from what has landed (no key, no network)
 	uv run python -m pipeline.column_tags
 
 # Read-only, and that is enforced rather than intended: `gold.render_health`
@@ -22,6 +22,15 @@ test:          ## unit tests only (no database needed)
 
 test-all:      ## unit + integration (needs `make up`)
 	uv run pytest -q
+
+# pytest-cov arrives EPHEMERALLY, so a measurement tool never becomes a runtime
+# dependency -- the same argument as the diagram generator. Not wired into CI: a
+# coverage gate on a suite this size mostly teaches people to write tests that
+# raise the number, and the number here is already an outcome of the testing
+# discipline rather than a target it was fitted to. Run it to check that claim.
+coverage:      ## statement coverage over src/pipeline and analysis (needs `make up`)
+	uv run --with pytest-cov pytest -q --cov=src/pipeline --cov=analysis \
+	    --cov-report=term-missing:skip-covered
 
 # ruff first, and mypy does not run if ruff fails. That ordering is the point,
 # not an accident of Make's default: ruff's F rules are pyflakes, so an undefined

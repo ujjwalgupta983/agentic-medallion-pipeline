@@ -377,24 +377,22 @@ def test_flag_counts_cannot_exceed_the_load_they_were_counted_over(conn, loaded,
     with conn.cursor() as cur:
         cur.execute("SELECT run_id FROM public.pipeline_runs WHERE stage='silver' LIMIT 1")
         run_id = cur.fetchone()[0]
-    with pytest.raises(psycopg2.errors.CheckViolation):
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO public.pipeline_run_flags (run_id, flag, rows_flagged, rows_total) "
-                "VALUES (%s, 'probe_flag', 11, 10)",
-                (run_id,),
-            )
+    with pytest.raises(psycopg2.errors.CheckViolation), conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO public.pipeline_run_flags (run_id, flag, rows_flagged, rows_total) "
+            "VALUES (%s, 'probe_flag', 11, 10)",
+            (run_id,),
+        )
 
 
 def test_flag_counts_for_a_run_nobody_recorded_are_refused(conn, loaded, probe):
     """Same argument as silver.tickets.run_id: telemetry pointing at a run that
     does not exist is worse than no telemetry, because it reads as an answer."""
-    with pytest.raises(psycopg2.errors.ForeignKeyViolation):
-        with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO public.pipeline_run_flags (run_id, flag, rows_flagged, rows_total) "
-                "VALUES (-1, 'probe_flag', 1, 10)"
-            )
+    with pytest.raises(psycopg2.errors.ForeignKeyViolation), conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO public.pipeline_run_flags (run_id, flag, rows_flagged, rows_total) "
+            "VALUES (-1, 'probe_flag', 1, 10)"
+        )
 
 
 # --------------------------------------------------------------------------- #

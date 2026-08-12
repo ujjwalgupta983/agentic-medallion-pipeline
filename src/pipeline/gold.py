@@ -63,12 +63,6 @@ GOLD_VIEWS: dict[str, str] = {
     "cost_by_building": "ticket_count",
 }
 
-# Everything sql/gold.sql defines, business or not. Used only to state the fact
-# that the two sets differ, and by the tests that keep them honest — nothing in
-# the build path iterates it, because there is nothing generic to do to a view
-# whose denominator is not comparable with the others'.
-HEALTH_VIEWS: tuple[str, ...] = ("pipeline_health",)
-
 # The population every gold view is built over: silver minus the 21 QA rows.
 # Written once here and once in sql/gold.sql, and `verify` is what keeps the two
 # statements honest about each other.
@@ -101,8 +95,8 @@ class GoldResult:
 def apply_schema(conn: Connection) -> None:
     """Apply sql/gold.sql. Idempotent — it drops and recreates every gold view.
 
-    That is the three business views in GOLD_VIEWS plus HEALTH_VIEWS; only the
-    former are verified, for the reason written above GOLD_VIEWS.
+    That is the three business views in GOLD_VIEWS plus gold.pipeline_health;
+    only the former are verified, for the reason written above GOLD_VIEWS.
     """
     with conn.cursor() as cur:
         cur.execute(GOLD_SCHEMA_FILE.read_text())

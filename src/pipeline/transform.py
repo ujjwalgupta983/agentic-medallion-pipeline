@@ -374,9 +374,8 @@ def classify_resolution(note: str | None) -> bool | None:
         return None
     if _DUPLICATE_RE.search(note):  # 823 — closed as a duplicate, NOT fixed
         return False
-    if _UNRESOLVED_RE.search(note):  # 3,204 — explicitly still open
-        return False
-    return True  # 4,678 — everything else
+    # 3,204 are explicitly still open; the remaining 4,678 read as resolved.
+    return not _UNRESOLVED_RE.search(note)
 
 
 def parse_dup_target(note: str | None) -> int | None:
@@ -454,15 +453,12 @@ def is_test_row(
     exclusion is a visible line of business logic somebody can question, rather
     than 21 rows that vanished during cleaning with no record.
     """
-    if (category or "").strip().lower() in _TEST_CATEGORIES:
-        return True
-    if "test" in (building or "").lower():
-        return True
-    if "test" in (submitted_by or "").lower():
-        return True
-    if (description or "").strip().lower() in _TEST_DESCRIPTIONS:
-        return True
-    return False
+    return (
+        (category or "").strip().lower() in _TEST_CATEGORIES
+        or "test" in (building or "").lower()
+        or "test" in (submitted_by or "").lower()
+        or (description or "").strip().lower() in _TEST_DESCRIPTIONS
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -472,38 +468,30 @@ def is_test_row(
 CATEGORY_MAP_FILE = ROOT / "seeds" / "category_map.csv"
 
 # THE APPROVAL GATE — and the measurement that argues against its own threshold.
-# Both halves are true, and writing down only the first would be dishonest.
 #
-# What it does: a `decided_by = model` row whose confidence is below this floor
-# does not reach silver unless a human has countersigned that specific mapping.
-# That is the difference between a convention and a checkpoint. `decided_by`
-# already recorded who decided; a provenance column nothing enforces is a note.
+# A `decided_by = model` row below this floor does not reach silver unless a human
+# has countersigned that specific mapping. That is the difference between a
+# convention and a checkpoint: `decided_by` already recorded who decided, and a
+# provenance column nothing enforces is a note.
 #
-# What the evidence says. `make eval` scored the 31 model answers in the
-# committed seed and split them on the prompt's own 0.9 instruction
-# (agent_output/eval_offline.json): the four sub-0.9 answers were 4/4 CORRECT,
-# the 27 at-or-above were 26/27, and the single error — 'DELETE ME' -> UNKNOWN,
-# which a human later corrected to TEST — arrived at confidence 1.00. On this
-# sample the floor selects exactly the wrong rows. It is not a correctness
+# But `make eval` split the 31 model answers on the prompt's own 0.9 instruction
+# (agent_output/eval_offline.json) and the four sub-0.9 answers were 4/4 CORRECT,
+# the 27 at-or-above 26/27, and the single error arrived at confidence 1.00. On
+# this sample the floor selects exactly the wrong rows. It is not a correctness
 # filter and must not be described as one.
 #
-# So the floor does not decide the mapping; it decides WHO HAS TO LOOK. Refusing
-# on the number alone would withhold '???', 'Maintenance', 'Misc' and 'Other'
-# and drop the 517 tickets behind them into `category_unmapped` — measured on a
-# full load, the flag moves 5 -> 522 and 89 otherwise-clean rows become flagged
-# — on the strength of a signal this repo has measured as uninformative. All
-# four are countersigned in the seed, so the gate is enforced today AND admits
-# everything: the pipeline's output is unchanged, which is the honest outcome
-# when a human looks and the measurement supports what they see.
+# So it decides WHO HAS TO LOOK, not what the mapping is. Refusing on the number
+# alone would withhold '???', 'Maintenance', 'Misc' and 'Other' and drop their
+# 517 tickets into category_unmapped — measured, the flag moves 5 -> 522 — on a
+# signal measured here as uninformative. All four are countersigned, so the gate
+# is enforced today and admits everything: output is unchanged.
 #
-# WHAT WOULD FLIP THIS. Four sub-0.9 answers on one file is not a calibration
-# curve — it is too small to conclude anything in either direction, including
-# the conclusion above. Re-measure on more data: a second source file, or the
-# independently-produced hand labels docs/REVIEW.md P2 asks for. If sub-floor
-# answers are then measurably worse, the floor earns the right to withhold
-# outright rather than merely demand a signature. If they are measurably no
-# worse on a sample large enough to say so, delete the floor rather than keep a
-# checkpoint no evidence supports.
+# FLIP CONDITION. Four answers is not a calibration curve; it is too small to
+# conclude anything, including the above. Re-measure on a second source file or
+# on the independent hand labels docs/REVIEW.md P2 asks for. If sub-floor answers
+# are then measurably worse, the floor earns the right to withhold outright. If
+# they are measurably no worse, delete it rather than keep a checkpoint no
+# evidence supports.
 CONFIDENCE_FLOOR = 0.9
 
 
@@ -662,6 +650,54 @@ def _blank_to_none(value: str | None) -> str | None:
     return text or None
 
 
+def _timestamps(
+    raw: dict[str, str], flags: _Flags
+) -> tuple[datetime | None, datetime | None, float | None]:
+    """Parse both timestamps and the duration between them, flagging as it goes."""
+    created_text = raw.get("created_at") or ""
+    resolved_text = raw.get("resolved_at") or ""
+    created = parse_timestamp(created_text)
+    resolved = parse_timestamp(resolved_text)
+
+    if created is None:
+        flags.add("created_at_unparsed")
+    # A blank resolved_at is an open ticket, not a parse failure. Only non-blank
+    # junk ('???', 'never', 'pending') is a quality problem worth flagging;
+    # conflating the two would flag 4,939 perfectly normal open tickets.
+    if resolved is None and resolved_text.strip():
+        flags.add("resolved_at_unparsed")
+    if is_ambiguous_date(created_text) or is_ambiguous_date(resolved_text):
+        flags.add("ambiguous_date")
+
+    hours = resolution_hours(created, resolved)
+    if created and resolved and hours is None:
+        # Keep BOTH timestamps and null only the duration. The row is not
+        # swapped: some of these inversions are our own artifacts from the
+        # ambiguous month-first reading, and swapping would launder a parse bug
+        # into fabricated data that looks clean and is impossible to audit.
+        flags.add("negative_duration")
+    return created, resolved, hours
+
+
+def _enumerations(
+    raw: dict[str, str], category_raw: str, category_map: dict[str, str], flags: _Flags
+) -> tuple[str | None, str, str | None]:
+    """The three closed-ish domains: priority, building, category."""
+    priority = normalise_priority(raw.get("priority"))
+    if priority is None:
+        flags.add("priority_unmapped")
+
+    building, building_ok = normalise_building(raw.get("building"))
+    if not building_ok:
+        flags.add("building_unknown")
+
+    category = category_map.get(category_raw.strip().lower())
+    if category is None:
+        category = category_raw.strip() or None
+        flags.add("category_unmapped")
+    return priority, building, category
+
+
 def transform_row(raw: dict[str, str], category_map: dict[str, str]) -> dict[str, object]:
     """Clean exactly one row. Pure, and the unit every test targets."""
     flags = _Flags()
@@ -675,32 +711,8 @@ def transform_row(raw: dict[str, str], category_map: dict[str, str]) -> dict[str
         category_raw, description_raw = description_raw, category_raw
         flags.add("category_swap_repaired")
 
-    # --- timestamps ---
-    created_text = raw.get("created_at") or ""
-    resolved_text = raw.get("resolved_at") or ""
-    created = parse_timestamp(created_text)
-    resolved = parse_timestamp(resolved_text)
+    created, resolved, hours = _timestamps(raw, flags)
 
-    if created is None:
-        flags.add("created_at_unparsed")
-    # A blank resolved_at is an open ticket, not a parse failure. Only non-blank
-    # junk ('???', 'never', 'pending') is a quality problem worth flagging;
-    # conflating the two would flag 4,939 perfectly normal open tickets.
-    if resolved is None and resolved_text.strip():
-        flags.add("resolved_at_unparsed")
-
-    if is_ambiguous_date(created_text) or is_ambiguous_date(resolved_text):
-        flags.add("ambiguous_date")
-
-    hours = resolution_hours(created, resolved)
-    if created and resolved and hours is None:
-        # Keep BOTH timestamps and null only the duration. The row is not
-        # swapped: some of these inversions are our own artifacts from the
-        # ambiguous month-first reading, and swapping would launder a parse bug
-        # into fabricated data that looks clean and is impossible to audit.
-        flags.add("negative_duration")
-
-    # --- money and SLA ---
     cost, cost_ok = parse_cost(raw.get("cost"))
     if not cost_ok:
         flags.add("cost_invalid")
@@ -709,20 +721,7 @@ def transform_row(raw: dict[str, str], category_map: dict[str, str]) -> dict[str
     if not sla_ok:
         flags.add("sla_invalid")
 
-    # --- enumerations ---
-    priority = normalise_priority(raw.get("priority"))
-    if priority is None:
-        flags.add("priority_unmapped")
-
-    building, building_ok = normalise_building(raw.get("building"))
-    if not building_ok:
-        flags.add("building_unknown")
-
-    category_key = category_raw.strip().lower()
-    category = category_map.get(category_key)
-    if category is None:
-        category = category_raw.strip() or None
-        flags.add("category_unmapped")
+    priority, building, category = _enumerations(raw, category_raw, category_map, flags)
 
     # --- resolution state ---
     note = raw.get("resolution_notes") or ""

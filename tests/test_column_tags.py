@@ -292,7 +292,7 @@ def test_the_grain_is_one_tag_per_column_per_delivery():
     would let today's delivery overwrite the evidence for yesterday's."""
     scan = ct.scan_rows(
         [
-            *rows("monday.csv", cost="1234.56 987.00 N/A".split()),
+            *rows("monday.csv", cost=["1234.56", "987.00", "N/A"]),
             *rows("tuesday.csv", cost=["", "", ""]),
         ]
     )
@@ -308,7 +308,8 @@ def test_distinct_estimate_says_when_it_is_only_a_lower_bound(monkeypatch):
     the number honest when the cap bites. Patched rather than fed 20,001 values,
     because the mechanism is the claim and the constant is not."""
     monkeypatch.setattr(ct, "MAX_TRACKED_VALUES", 3)
-    tag = ct.scan_rows(rows("delivery.csv", ticket_id="a b c d e f".split())).tag("ticket_id")
+    scan = ct.scan_rows(rows("delivery.csv", ticket_id=["a", "b", "c", "d", "e", "f"]))
+    tag = scan.tag("ticket_id")
 
     assert tag is not None
     assert tag.distinct_estimate == 3

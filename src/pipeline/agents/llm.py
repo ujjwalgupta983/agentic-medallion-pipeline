@@ -80,6 +80,105 @@ class Completion:
         return self.prompt_tokens + self.completion_tokens
 
 
+def _api_key() -> str:
+    """The key, or a message that says where to get one and who needs it."""
+    key = os.environ.get("OPENROUTER_API_KEY")
+    if not key:
+        raise LLMUnavailable(
+            "OPENROUTER_API_KEY is not set.\n"
+            "  Get a free key at https://openrouter.ai/keys, then:\n"
+            "    export OPENROUTER_API_KEY=sk-or-...\n"
+            "  The pipeline itself never needs this — only `make agents` does."
+        )
+    return key
+
+
+def _build_request(
+    *,
+    prompt: str,
+    system: str | None,
+    schema: dict[str, Any] | None,
+    model_id: str,
+    max_tokens: int,
+) -> urllib.request.Request:
+    messages = ([{"role": "system", "content": system}] if system else []) + [
+        {"role": "user", "content": prompt}
+    ]
+    body: dict[str, Any] = {"model": model_id, "messages": messages, "max_tokens": max_tokens}
+    if schema is not None:
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "result", "strict": True, "schema": schema},
+        }
+    return urllib.request.Request(
+        API_URL,
+        data=json.dumps(body).encode(),
+        headers={
+            "Authorization": f"Bearer {_api_key()}",
+            "Content-Type": "application/json",
+            # OpenRouter asks for these so free-tier usage is attributable.
+            "HTTP-Referer": "https://github.com/ujjwalgupta983/agentic-medallion-pipeline",
+            "X-Title": "agentic-medallion-pipeline",
+        },
+    )
+
+
+def _post_with_retry(req: urllib.request.Request, timeout: int) -> tuple[dict[str, Any], float]:
+    """POST, retrying ONLY on 429. Returns the payload and how long it took.
+
+    The free tier draws on a shared upstream pool, so a rate-limit is routine
+    rather than exceptional — the second real run of this agent hit one.
+    Everything else fails immediately: retrying a 400 just makes the same mistake
+    more slowly.
+    """
+    started = time.monotonic()
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read()), time.monotonic() - started
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:400]
+            if exc.code == 429 and attempt < 3:
+                wait = 5 * (attempt + 1)
+                log.warning("rate limited by the free tier; retrying in %ds", wait)
+                time.sleep(wait)
+                continue
+            raise LLMUnavailable(f"OpenRouter returned {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise LLMUnavailable(f"could not reach OpenRouter: {exc.reason}") from exc
+    raise LLMUnavailable("rate limited after 4 attempts")
+
+
+def _fields_from(
+    payload: dict[str, Any], *, model_id: str, max_tokens: int, elapsed: float
+) -> dict[str, Any]:
+    """Validate the reply and pull out what a Completion needs.
+
+    Truncation is diagnosed HERE, where the cause is still visible. Left alone, a
+    cut-off reply reaches extract_json and fails as "no JSON found in reply",
+    which reads like a prompt-formatting problem and sends the next engineer to
+    rewrite a prompt that was fine.
+    """
+    if "choices" not in payload:
+        raise LLMUnavailable(f"unexpected response shape: {str(payload)[:300]}")
+    usage = payload.get("usage") or {}
+    choice = payload["choices"][0]
+    if choice.get("finish_reason") == "length":
+        raise LLMUnavailable(
+            f"reply truncated at max_tokens={max_tokens} "
+            f"({usage.get('completion_tokens', 0)} completion tokens) — the reply is "
+            f"incomplete, not malformed. Raise max_tokens or ask for less "
+            f"(the quality agent's --max-rules is the usual lever)."
+        )
+    return {
+        "text": choice["message"]["content"] or "",
+        "model": payload.get("model", model_id),
+        "prompt_tokens": usage.get("prompt_tokens", 0),
+        "completion_tokens": usage.get("completion_tokens", 0),
+        "seconds": elapsed,
+    }
+
+
 def complete(
     prompt: str,
     *,
@@ -110,87 +209,12 @@ def complete(
     if tape is not None and tape.mode == tapes.REPLAY:
         return Completion(**tape.read(cassette_key))
 
-    key = os.environ.get("OPENROUTER_API_KEY")
-    if not key:
-        raise LLMUnavailable(
-            "OPENROUTER_API_KEY is not set.\n"
-            "  Get a free key at https://openrouter.ai/keys, then:\n"
-            "    export OPENROUTER_API_KEY=sk-or-...\n"
-            "  The pipeline itself never needs this — only `make agents` does."
-        )
-
-    messages = ([{"role": "system", "content": system}] if system else []) + [
-        {"role": "user", "content": prompt}
-    ]
-    body: dict[str, Any] = {"model": model_id, "messages": messages, "max_tokens": max_tokens}
-    if schema is not None:
-        body["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {"name": "result", "strict": True, "schema": schema},
-        }
-
-    req = urllib.request.Request(
-        API_URL,
-        data=json.dumps(body).encode(),
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            # OpenRouter asks for these so free-tier usage is attributable.
-            "HTTP-Referer": "https://github.com/ujjwalgupta983/agentic-medallion-pipeline",
-            "X-Title": "agentic-medallion-pipeline",
-        },
+    req = _build_request(
+        prompt=prompt, system=system, schema=schema, model_id=model_id, max_tokens=max_tokens
     )
+    payload, elapsed = _post_with_retry(req, timeout)
+    fields = _fields_from(payload, model_id=model_id, max_tokens=max_tokens, elapsed=elapsed)
 
-    # Retry on 429 only. The free tier draws on a shared upstream pool, so a
-    # rate-limit is routine rather than exceptional — the second real run of this
-    # agent hit one. Everything else fails immediately: retrying a 400 just makes
-    # the same mistake more slowly.
-    started = time.monotonic()
-    payload = None
-    for attempt in range(4):
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read())
-            break
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode(errors="replace")[:400]
-            if exc.code == 429 and attempt < 3:
-                wait = 5 * (attempt + 1)
-                log.warning("rate limited by the free tier; retrying in %ds", wait)
-                time.sleep(wait)
-                continue
-            raise LLMUnavailable(f"OpenRouter returned {exc.code}: {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise LLMUnavailable(f"could not reach OpenRouter: {exc.reason}") from exc
-    if payload is None:
-        raise LLMUnavailable("rate limited after 4 attempts")
-    elapsed = time.monotonic() - started
-
-    if "choices" not in payload:
-        raise LLMUnavailable(f"unexpected response shape: {str(payload)[:300]}")
-
-    usage = payload.get("usage") or {}
-    choice = payload["choices"][0]
-
-    # Diagnose truncation here, where the cause is still visible. Left alone, a
-    # cut-off reply reaches extract_json and fails as "no JSON found in reply",
-    # which reads like a prompt-formatting problem and sends the next engineer to
-    # rewrite a prompt that was fine.
-    if choice.get("finish_reason") == "length":
-        raise LLMUnavailable(
-            f"reply truncated at max_tokens={max_tokens} "
-            f"({usage.get('completion_tokens', 0)} completion tokens) — the reply is "
-            f"incomplete, not malformed. Raise max_tokens or ask for less "
-            f"(the quality agent's --max-rules is the usual lever)."
-        )
-
-    fields = {
-        "text": choice["message"]["content"] or "",
-        "model": payload.get("model", model_id),
-        "prompt_tokens": usage.get("prompt_tokens", 0),
-        "completion_tokens": usage.get("completion_tokens", 0),
-        "seconds": elapsed,
-    }
     if tape is not None and tape.mode == tapes.RECORD:
         tape.write(
             cassette_key,
