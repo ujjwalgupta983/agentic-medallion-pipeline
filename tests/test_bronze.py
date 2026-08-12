@@ -838,11 +838,10 @@ def test_failed_stage_does_not_commit_partial_work(conn):
         cur.execute("TRUNCATE probe_partial")
     conn.commit()
 
-    with pytest.raises(RuntimeError):
-        with dbmod.run_stage(conn, "probe"):
-            with conn.cursor() as cur:
-                cur.execute("INSERT INTO probe_partial VALUES (1), (2), (3)")
-            raise RuntimeError("halfway")
+    with pytest.raises(RuntimeError), dbmod.run_stage(conn, "probe"):
+        with conn.cursor() as cur:
+            cur.execute("INSERT INTO probe_partial VALUES (1), (2), (3)")
+        raise RuntimeError("halfway")
 
     with conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM probe_partial")

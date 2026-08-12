@@ -14,3 +14,6 @@ agent_output/eval_live.json
 # than merely left untracked so a stray `git add -A` cannot put it back. Delete
 # these four lines to land it.
 scripts/make_dataflow_gif.py
+
+# Written by `make coverage`; the number belongs in a report, not in git.
+.coverage

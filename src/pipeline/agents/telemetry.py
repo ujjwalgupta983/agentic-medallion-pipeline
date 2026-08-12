@@ -308,9 +308,11 @@ def _eval_report(
                     completion_tokens=_absent_or(int, repeat, "completion_tokens", here),
                     seconds=_absent_or(float, repeat, "seconds", here),
                     ran_at=ran_at,
-                                detail=_subset(repeat, ("asked", "answered", "correct", "accuracy",
-                                            "coverage", "format_compliance",
-                                            "enum_violations")),
+                    detail=_subset(
+                        repeat,
+                        ("asked", "answered", "correct", "accuracy", "coverage",
+                         "format_compliance", "enum_violations"),
+                    ),
                 )
             )
     return rows, notes

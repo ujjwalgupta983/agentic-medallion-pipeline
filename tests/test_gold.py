@@ -700,7 +700,7 @@ def test_the_health_view_carries_the_run_counts_its_numbers_were_computed_over(c
     runs_in_window is the failure rate's, and measured_coverage_pct is the gap
     between them so nobody has to subtract.
     """
-    assert HEALTH_DENOMINATORS <= columns_of(conn, "pipeline_health")
+    assert columns_of(conn, "pipeline_health") >= HEALTH_DENOMINATORS
 
     bad = scalar(
         conn,

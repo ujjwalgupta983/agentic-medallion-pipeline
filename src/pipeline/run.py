@@ -1,18 +1,23 @@
-"""The entrypoint: `python -m pipeline.run` — bronze -> column_tags -> silver -> gold.
+"""The entrypoint: `python -m pipeline.run` — bronze -> silver -> gold.
 
-    make run                                      the whole pipeline
-    uv run python -m pipeline.run --stage silver  one stage on its own
+    make run                                            the pipeline
+    uv run python -m pipeline.run --stage silver        one stage on its own
+    uv run python -m pipeline.run --stage column_tags  the opt-in stage (make tags)
 
 `run_pipeline` below is the pipeline. It is meant to be read top to bottom in one
 screen, and every line in it is either a stage or a gate. Anything that needed
 more explanation than a sentence lives in the module it belongs to.
 
-column_tags sits between landing and silver because it describes WHAT ARRIVED:
-it reads bronze's JSONB and writes one tag per column per delivery, so a column
-that drifted in is classified before anything downstream decides whether to
-project it. It is a pipeline stage and not an agent — it infers from value
-shapes (pipeline.shapes) with no model and no network, which is what lets it run
-here at all.
+column_tags is a stage but NOT a default one, and the reason is a measurement.
+It describes what arrived — one tag per column per delivery, inferred from value
+shapes with no model and no network — and it costs 0.47s of what would otherwise
+be a 1.4s run, roughly a quarter of the pipeline. Nothing downstream reads the
+tags: no query in src/, sql/ or analysis/ touches bronze.column_tags. Paying a
+quarter of every load for data with no consumer is the definition of speculative,
+so it runs on request (`make tags`, or --stage column_tags) and its place between
+landing and silver is preserved for the day something consumes it. Flip
+condition: the first reader. Then it goes back into DEFAULT_STAGES and the cost
+buys something.
 
 NO NETWORK. NO API KEY. NOT EVER.
 This module imports pipeline.bronze, pipeline.column_tags, pipeline.silver and
@@ -55,7 +60,13 @@ from pipeline import bronze, column_tags, db, gold, silver
 
 log = logging.getLogger("pipeline.run")
 
+# Every stage that can be asked for, in the order they must run and print.
 STAGES: tuple[str, ...] = ("bronze", "column_tags", "silver", "gold")
+
+# What `make run` runs. column_tags is absent deliberately — see the module
+# docstring. Keeping it in STAGES means `--stage column_tags` still works and the
+# summary table still knows where it belongs.
+DEFAULT_STAGES: tuple[str, ...] = ("bronze", "silver", "gold")
 
 
 class GrainViolation(RuntimeError):
@@ -209,8 +220,8 @@ def check_grain(conn: Connection) -> str:
 # --------------------------------------------------------------------------- #
 
 
-def run_pipeline(conn: Connection, stages: Sequence[str] = STAGES) -> PipelineReport:
-    """bronze -> column_tags -> silver -> gold. This IS the pipeline; read it as one."""
+def run_pipeline(conn: Connection, stages: Sequence[str] = DEFAULT_STAGES) -> PipelineReport:
+    """bronze -> silver -> gold. This IS the pipeline; read it as one."""
     wanted = tuple(s for s in STAGES if s in set(stages))
     report = PipelineReport(requested=wanted)
 
@@ -272,7 +283,7 @@ def _timed(
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m pipeline.run",
-        description="Run the medallion pipeline: bronze -> column_tags -> silver -> gold.",
+        description="Run the medallion pipeline: bronze -> silver -> gold.",
     )
     parser.add_argument(
         "--stage",
@@ -295,7 +306,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         format="%(levelname)-7s %(name)s: %(message)s",
     )
 
-    stages = (args.stage,) if args.stage else STAGES
+    stages = (args.stage,) if args.stage else DEFAULT_STAGES
     conn = db.connect()
     try:
         report = run_pipeline(conn, stages)

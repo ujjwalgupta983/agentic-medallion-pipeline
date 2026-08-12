@@ -423,6 +423,63 @@ def _insert_batch(cur: Cursor, batch: list[dict[str, object]], page_size: int) -
     return cur.rowcount
 
 
+def _record(
+    row: BronzeRow,
+    *,
+    source_file: str,
+    ingested_at: str,
+    run_id: int | None,
+    drift: HeaderDrift | None,
+    header: tuple[str, ...],
+) -> dict[str, object]:
+    """One row as the INSERT sees it: natural key, hash, and both JSONB payloads."""
+    meta: dict[str, object] = {
+        "source_file": source_file,
+        "source_row": row.source_row,
+        "ingested_at": ingested_at,
+        # The run that LANDED this row. Never rewritten, because a re-run's
+        # ON CONFLICT DO NOTHING leaves the metadata alone — so it keeps naming
+        # the run that actually wrote the row rather than the most recent one to
+        # have read the file.
+        "run_id": run_id,
+        "row_hash": row.row_hash,
+        "content_hash": row.content_hash,
+    }
+    # The header is a property of the FILE, not of the row. Writing it on every
+    # row cost 1.8 MB to record one distinct value 10,280 times — more than
+    # record_content itself. Record the DEVIATION instead: the contract lives in
+    # version-controlled code, so what is worth storing is where a delivery
+    # departed from it.
+    if drift is not None:
+        meta["drift"] = {"kind": drift.kind, "severity": drift.severity}
+        meta["columns"] = list(header)  # ordered, duplicates preserved
+    if row.malformed:
+        meta["malformed"] = True
+        meta["raw_fields"] = list(row.raw_fields)
+        meta["field_count"] = len(row.raw_fields)
+    return {
+        "source_file": source_file,
+        "source_row": row.source_row,
+        "row_hash": row.row_hash,
+        "meta": Json(meta),
+        "content": Json(row.content),
+    }
+
+
+def _warn_content_changed(source_file: str, changed: list[int], named: list[int]) -> None:
+    """Name the lines whose content moved under an existing key, capped."""
+    log.warning(
+        "%s: %d row(s) arrived with DIFFERENT content at a line number already "
+        "loaded. NOTHING WAS OVERWRITTEN — bronze holds what arrived first. "
+        "source_row %s%s. If the correction should be published, load it as a new "
+        "source_file version",
+        source_file,
+        len(changed),
+        named,
+        f" (+{len(changed) - len(named)} more)" if len(changed) > len(named) else "",
+    )
+
+
 def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) -> IngestResult:
     """Load the CSV into bronze.raw_tickets. Safe to re-run.
 
@@ -483,42 +540,20 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
 
         for row in read_rows(path):
             rows_read += 1
-            meta: dict[str, object] = {
-                "source_file": source_file,
-                "source_row": row.source_row,
-                "ingested_at": ingested_at,
-                # The run that LANDED this row. Never rewritten, because a
-                # re-run's ON CONFLICT DO NOTHING leaves the metadata alone —
-                # so it keeps naming the run that actually wrote the row rather
-                # than the most recent one to have read the file.
-                "run_id": stats["run_id"],
-                "row_hash": row.row_hash,
-                "content_hash": row.content_hash,
-            }
-            # The header is a property of the FILE, not of the row. Writing it on
-            # every row cost 1.8 MB to record one distinct value 10,280 times —
-            # more than record_content itself. Record the DEVIATION instead: the
-            # contract lives in version-controlled code, so what's worth storing
-            # is where a delivery departed from it.
-            if drift is not None:
-                meta["drift"] = {"kind": drift.kind, "severity": drift.severity}
-                meta["columns"] = list(header)  # ordered, duplicates preserved
             if row.malformed:
                 malformed += 1
-                meta["malformed"] = True
-                meta["raw_fields"] = list(row.raw_fields)
-                meta["field_count"] = len(row.raw_fields)
             else:
                 hashes.add(row.row_hash)
 
             batch.append(
-                {
-                    "source_file": source_file,
-                    "source_row": row.source_row,
-                    "row_hash": row.row_hash,
-                    "meta": Json(meta),
-                    "content": Json(row.content),
-                }
+                _record(
+                    row,
+                    source_file=source_file,
+                    ingested_at=ingested_at,
+                    run_id=stats["run_id"],
+                    drift=drift,
+                    header=header,
+                )
             )
             if len(batch) >= batch_size:
                 n, drifted = flush()
@@ -532,16 +567,7 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
 
         named = changed[:_CHANGED_LOG_CAP]
         if changed:
-            log.warning(
-                "%s: %d row(s) arrived with DIFFERENT content at a line number "
-                "already loaded. NOTHING WAS OVERWRITTEN — bronze holds what "
-                "arrived first. source_row %s%s. If the correction should be "
-                "published, load it as a new source_file version",
-                source_file,
-                len(changed),
-                named,
-                f" (+{len(changed) - len(named)} more)" if len(changed) > len(named) else "",
-            )
+            _warn_content_changed(source_file, changed, named)
 
         result = IngestResult(
             rows_read=rows_read,

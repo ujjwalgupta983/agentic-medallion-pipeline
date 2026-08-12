@@ -19,7 +19,7 @@ cd agentic-medallion-pipeline
 uv sync --all-extras --python 3.12
 
 docker compose up -d --wait      # Postgres 16 on host port 5434
-make run                         # bronze -> column_tags -> silver -> gold, ~1.9s
+make run                         # bronze -> silver -> gold, ~1.3s
 ```
 
 That is the whole thing. `make run` is idempotent — run it twice and the second inserts nothing.
@@ -28,11 +28,13 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 
 | Command | What it does |
 |---|---|
-| `make run` | the pipeline: bronze → column_tags → silver → gold |
-| `make test` | 491 unit tests — **no database needed** |
-| `make test-all` | 693 tests including integration |
-| `make lint` | `ruff check` + `mypy` |
+| `make run` | the pipeline: bronze → silver → gold |
+| `make test` | 494 unit tests — **no database needed** |
+| `make test-all` | 696 tests including integration |
+| `make coverage` | statement coverage — **95%** over 2,979 statements |
+| `make lint` | `ruff check` + `mypy`, including complexity and length limits |
 | `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
+| `make tags` | metadata auto-tagging — **opt-in**, see [good to have #2](#4-the-good-to-have-list--what-was-built) |
 | `make health` | the run log as a dashboard |
 | `make agent-cost` | what the agents have cost, from committed artefacts |
 | `make agents-dry` / `make quality-dry` | each agent's deterministic half — no key, no network |
@@ -58,7 +60,7 @@ The model used is `google/gemma-4-26b-a4b-it:free` — the **free** tier, delibe
 
 <p align="center">
   <img src="docs/assets/dataflow.gif" width="900"
-       alt="raw_tickets.csv flowing through bronze, column_tags and silver, past the grain gate, into three gold views">
+       alt="raw_tickets.csv flowing through bronze and silver, past the grain gate, into three gold views">
 </p>
 
 <sub>Animated. The completed state is both the first and last frame, so a still render loses nothing —
@@ -75,7 +77,7 @@ redelivery with a *changed* value is counted and named rather than silently drop
 
 **Silver — what it means.** 22 typed columns and exactly the same 10,280 rows, asserted every run.
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — which is what makes 491 of the tests run without Postgres.
+database** — which is what makes 494 of the tests run without Postgres.
 
 **Gold — what the business asks.** Three plain views. No metric ships without its coverage on the
 same row, and `gold.verify()` re-derives each view's denominator at build time, because a row
@@ -206,7 +208,7 @@ descriptions grow near-linearly, so any agent built on *that* column would scale
 
 Verified rather than argued: `scripts/generate_sample.py` resamples the real file into a 50,000-row
 delivery with the same defect rates, and landing it beside the original takes the pipeline to 60,280
-rows in ~10s with the grain gate holding.
+rows in ~7s with the grain gate holding.
 
 **What actually breaks, in order:**
 
@@ -239,7 +241,7 @@ Python.
 | # | Item | Status |
 |---|---|---|
 | 1 | **Data lineage** | ✅ `run_id` on bronze metadata and every silver row; the full chain asserted over all 10,280 rows |
-| 2 | **Metadata auto-tagging at landing** | ✅ a `column_tags` stage derives type, PII hint and sensitivity from value shapes. Honest result: agrees with the hand-written `PII_COLUMNS` on 11 of 13 columns |
+| 2 | **Metadata auto-tagging at landing** | ✅ built, but **opt-in** (`make tags`) rather than in `make run` — it cost a quarter of every load and nothing reads what it writes. Derives type, PII hint and sensitivity from value shapes; agrees with the hand-written `PII_COLUMNS` on 11 of 13 columns |
 | 3 | **Cross-source reconciliation** | ⚪️ **refused, on purpose** — one source, so it cannot be demonstrated. The dimensional model it implies is specified instead |
 | 4 | **Agent evaluation harness** | ✅ `make eval` — accuracy, coverage, format compliance, enum violations, confidence calibration, offline in 0.5s |
 | 5 | **Human-in-the-loop gates** | ✅ a confidence floor in `load_category_map` that withholds un-countersigned model rows, plus `DROP` being *unrepresentable* in the agent's action enum |
@@ -286,5 +288,6 @@ the evidence disappears with the rows. So silver records the claim, flags it, an
 | [`docs/REVIEW.md`](docs/REVIEW.md) | a critical review of this repo, and what was done about each finding |
 | [`AGENTS.md`](AGENTS.md) | orientation for AI coding agents working in this repo |
 
-**693 tests pass.** `make test` runs 491 of them with no database, in 13 seconds. CI runs three jobs
+**696 tests pass at 95% statement coverage.** `make test` runs 494 of them with no database, in
+13 seconds. `make lint` gates complexity and function length, not just style. CI runs three jobs
 on every push and asserts idempotency by running the pipeline twice.

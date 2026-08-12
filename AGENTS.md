@@ -8,7 +8,7 @@ and long on **the invariants that break silently**, because those are what an ag
 ## What this repo is
 
 A medallion pipeline over 10,280 deliberately messy support tickets:
-`bronze → column_tags → silver → gold`, Postgres 16, Python 3.12, uv, pytest. Two LLM agents sit
+`bronze → silver → gold` (plus an opt-in `column_tags` stage), Postgres 16, Python 3.12, uv, pytest. Two LLM agents sit
 **beside** the pipeline and are run by hand; their output is a committed CSV.
 
 It is an assignment submission, which changes what "good" means here: **the written reasoning is
@@ -29,9 +29,12 @@ No API key is needed for anything you will normally do. Only `make agents`, `mak
 ## Verify before you claim done
 
 ```bash
-make lint        # ruff check, then mypy. Fail-fast: mypy does not run if ruff fails
-make test        # 491 unit tests, no database
-make test-all    # 693 tests
+make lint        # ruff check, then mypy. Fail-fast: mypy does not run if ruff fails.
+                 # Gates COMPLEXITY (C901) and statements (PLR0915), not just style —
+                 # so a function that grows past the limit fails the build
+make test        # 494 unit tests, no database
+make test-all    # 696 tests
+make coverage    # 95% statement coverage, if you want to check you did not drop it
 ```
 
 ---
@@ -80,7 +83,12 @@ is not a gate.
 It is a byte copy of an earlier state of the seed. Tests rely on it *not* tracking the live seed. Do
 not regenerate it.
 
-**10. `config.EXPECTED_ROWS = 10_280` pins the test suite to the canonical delivery.**
+**10. `column_tags` is in `STAGES` but not `DEFAULT_STAGES`, on purpose.**
+It costs ~0.5s of a ~1.3s run and nothing in `src/`, `sql/` or `analysis/` reads
+`bronze.column_tags`. Do not "fix" `make run` by putting it back; the flip condition is the first
+consumer. It must stay in `STAGES` because the summary table orders rows by `STAGES.index`.
+
+**11. `config.EXPECTED_ROWS = 10_280` pins the test suite to the canonical delivery.**
 Loading a second file (e.g. the 50k sample) makes the suite fail until you
 `make clean && make up && make run`. That is expected, not a bug.
 
@@ -113,7 +121,7 @@ Loading a second file (e.g. the 50k sample) makes the suite fail until you
 src/pipeline/run.py            the single entrypoint = the DAG, meant to read in one screen
 src/pipeline/bronze.py         landing: JSONB keyed by name, redelivery detection
 src/pipeline/shapes.py         the value-shape alphabet, shared by tagger and profiler
-src/pipeline/column_tags.py    landing-time metadata tagging, derived from shapes
+src/pipeline/column_tags.py    metadata tagging from value shapes — OPT-IN, not in DEFAULT_STAGES
 src/pipeline/transform.py      ALL cleaning — pure, no database, testable without Postgres
 src/pipeline/silver.py         load, grain invariant, flag counts, drift alarm
 src/pipeline/gold.py           view application, verification, health renderer

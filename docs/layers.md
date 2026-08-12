@@ -57,6 +57,13 @@ past roughly 10M rows where the rebuild stops being free.
 
 ## Column tags — what it looks like
 
+**Opt-in, not part of `make run`.** It writes 13 rows and costs roughly 0.5s of what would
+otherwise be a 1.3s pipeline, and nothing in `src/`, `sql/` or `analysis/` reads those rows — only
+tests do. Paying a quarter of every load for data with no consumer is the speculative complexity
+this repo argues against elsewhere, so it runs on request (`make tags`, or
+`--stage column_tags`) and keeps its place between landing and silver for the day something
+consumes it. Flip condition: the first reader.
+
 A stage between bronze and silver that writes `bronze.column_tags`: one row per
 `(source_file, column_name)`, carrying `inferred_type`, `pii_hint`, `sensitivity`,
 `distinct_estimate`, `confidence`, `evidence` and `tagged_by ∈ {shape_rule, model, human}`.
@@ -91,7 +98,7 @@ everything: **a bad field is blanked and named in `quality_flags`; the row survi
 an unparseable date still counts in cost totals.
 
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — that is what makes 491 of the 693 tests run without Postgres. Two of the 22 columns are
+database** — that is what makes 494 of the 696 tests run without Postgres. Two of the 22 columns are
 not its business: `transformed_at` and `run_id` are properties of the *write*, attached at the write.
 
 **Lineage reaches the row, not just the file.** `silver.tickets.run_id` is a foreign key to

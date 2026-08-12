@@ -455,12 +455,11 @@ def _stream_bronze(columns: Sequence[str]) -> Iterator[dict[str, str | None]]:
         raise ValueError(f"not bronze columns: {sorted(unknown)}")
 
     projection = ", ".join(columns)
-    with contextlib.closing(db.connect()) as conn:
-        with conn.cursor(name="dq_profile") as cur:
-            cur.itersize = 5_000
-            cur.execute(f"SELECT {projection} FROM bronze.tickets")
-            for record in cur:
-                yield dict(zip(columns, record))
+    with contextlib.closing(db.connect()) as conn, conn.cursor(name="dq_profile") as cur:
+        cur.itersize = 5_000
+        cur.execute(f"SELECT {projection} FROM bronze.tickets")
+        for record in cur:
+            yield dict(zip(columns, record))
 
 
 def profile_bronze(columns: Sequence[str] = SOURCE_COLUMNS) -> TableProfile:

@@ -52,7 +52,7 @@ make test
 ```
 
 ```
-491 passed, 202 deselected in 12.86s
+494 passed, 202 deselected in 12.86s
 ```
 
 This is the subset CI runs before it has even finished pulling Postgres. If it passes
@@ -68,20 +68,20 @@ make run
 
 ```
   stage        status       rows in   rows out  seconds
-  bronze       ok            10,280     10,280     0.74
+  bronze       ok            10,280     10,280     0.45
       inserted=10280 already_present=0 malformed=0 content_changed=0 table_total=10280
-  column_tags  ok            10,280         13     0.56
-      tags=13 new=13 changed=0 unchanged=0 overridden=0 pii=4 undecided=1
-  silver       ok            10,280     10,280     0.96
+  silver       ok            10,280     10,280     0.85
       flagged=8161 clean=2119 drift=n/a (no earlier successful run recorded flag counts)
   gold         ok            10,259      3,413     0.03
       ops_scorecard=3150 sla_performance=72 cost_by_building=191
   grain gate: bronze 10,280 == silver 10,280  OK
-  total:      2.29s
+  total:      1.33s
 ```
 
-Four stages. `drift=n/a` because there is no earlier run to compare against — the alarm
-stays silent on a fresh database rather than firing on all eleven flags.
+Three stages. `column_tags` is a fourth, deliberately **opt-in** — it costs ~0.5s and
+nothing reads what it writes, so `make run` does not pay for it. Step 7 runs it.
+`drift=n/a` because there is no earlier run to compare against: the alarm stays silent on
+a fresh database rather than firing on all eleven flags.
 
 ---
 
@@ -92,19 +92,18 @@ make run
 ```
 
 ```
-  bronze       ok            10,280          0     0.49
+  bronze       ok            10,280          0     0.44
       inserted=0 already_present=10280 malformed=0 content_changed=0 table_total=10280
-  column_tags  ok            10,280          0     0.48
-      tags=13 new=0 changed=0 unchanged=13 overridden=0 pii=4 undecided=1
-  silver       ok            10,280     10,280     0.91
-      flagged=8161 clean=2119 drift=none vs run 3
-  gold         ok            10,259      3,413     0.04
+  silver       ok            10,280     10,280     0.79
+      flagged=8161 clean=2119 drift=none vs run 2
+  gold         ok            10,259      3,413     0.03
+      ops_scorecard=3150 sla_performance=72 cost_by_building=191
+  total:      1.26s
 ```
 
-Three separate idempotency claims in one screenshot: bronze `inserted=0` with
-`already_present=10280` (nothing *needed* inserting, which is different from nothing
-being inserted), column_tags `new=0 unchanged=13`, and `drift=none` now that there is a
-predecessor.
+Two idempotency claims in one screenshot: bronze `inserted=0` with
+`already_present=10280` — nothing *needed* inserting, which is different from nothing
+being inserted — and `drift=none` now that there is a predecessor to compare against.
 
 ---
 
@@ -115,7 +114,7 @@ make test-all
 ```
 
 ```
-693 passed in 43.86s
+696 passed in 43.86s
 ```
 
 ---
@@ -143,9 +142,14 @@ The chain is `gold view → silver row → run_id → pipeline_runs → bronze r
 
 ---
 
-## 7. Metadata auto-tagging at landing
+## 7. Metadata auto-tagging at landing — the opt-in stage
+
+`make run` does not run this, so run it first. That is the point: it costs ~0.5s of a
+~1.3s pipeline and nothing downstream reads the tags, so the pipeline does not pay for it.
 
 ```bash
+make tags
+
 docker exec turgon-postgres psql -U turgon -d tickets -c "
 SELECT column_name, inferred_type, pii_hint, sensitivity, confidence
 FROM bronze.column_tags ORDER BY pii_hint DESC NULLS LAST, column_name LIMIT 7;"
@@ -168,7 +172,7 @@ known false positive — `'Main Office'` and `'Alex Garcia'` are the same shape 
 `assigned_to` is absent from the top of this list because it abstains with a NULL hint
 rather than claiming FALSE. Both are documented, not accidents.
 
-`make tags` re-derives them on their own.
+`make tags` is how this stage runs — it is not part of `make run`.
 
 ---
 
@@ -426,23 +430,25 @@ TURGON_DATA_FILE=data/sample_50k.csv uv run python -m pipeline.run
 ```
 
 ```
-  bronze       ok            50,000     50,000     2.68
+  bronze       ok            50,000     50,000     2.46
       inserted=50000 already_present=0 malformed=0 content_changed=0 table_total=60280
-  column_tags  ok            60,280         13     2.71
-      tags=26 new=13 changed=0 unchanged=13 overridden=0 pii=8 undecided=2
-  silver       ok            60,280     60,280     4.68
-      flagged=47879 clean=12401 drift=none vs run 3
-  gold         ok            60,148      3,413     0.12
+  silver       ok            60,280     60,280     4.30
+      flagged=47879 clean=12401 drift=none vs run 5
+  gold         ok            60,148      3,413     0.16
+      ops_scorecard=3150 sla_performance=72 cost_by_building=191
   grain gate: bronze 60,280 == silver 60,280  OK
-  total:      10.19s
+  total:      6.92s
 ```
+
+(`make tags` on this database reports `tags=26 new=13 unchanged=13` — one tag row per
+column *per delivery*, which is the second-delivery path.)
 
 What this demonstrates, at roughly 6× the data:
 
 - **It adds rather than replaces.** `table_total=60280`, because bronze is keyed on
   `(source_file, source_row)`.
-- **`tags=26`** — one tag row per column *per delivery*, `new=13 unchanged=13`. A
-  column's shapes are a property of the file that carried it.
+- **`make tags` reports `tags=26`** — one tag row per column *per delivery*,
+  `new=13 unchanged=13`. A column's shapes are a property of the file that carried it.
 - **The grain gate holds** over a population it has never seen.
 - **`drift=none` is the generator validating itself.** The resampled flag shares stayed
   within the 20% threshold, which is the strongest available evidence that the sample has
@@ -469,7 +475,7 @@ The test suite is pinned to the canonical 10,280-row delivery, so after step 15 
 fail until you reset:
 
 ```bash
-make clean && make up && make run && make test-all      # back to 693 passed
+make clean && make up && make run && make test-all      # back to 696 passed
 ```
 
 ---

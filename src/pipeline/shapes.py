@@ -11,26 +11,11 @@ Two things follow from that, and they are the reason this notation exists:
     without saying whose. A shape histogram can leave the database when the
     values it was computed from cannot.
 
-WHY THIS LIVES IN `pipeline` AND NOT IN `pipeline.agents`, where it was written
-and where its first caller still is.
-
-`pipeline.run` must never import `pipeline.agents` — no network, no API key, not
-ever, and tests/test_run.py asserts the import graph because a docstring is not a
-constraint. The landing-time tagger in `pipeline.column_tags` needs exactly the
-notation the profiler already computes, and there were three ways to give it one:
-
-  1. Copy `value_shape` into the pipeline. Two implementations of one notation,
-     which drift apart the first time either is corrected — and then the shapes a
-     model reasons about stop being the shapes the warehouse recorded, silently.
-  2. Let the pipeline import the agent. That deletes the promise the project is
-     built on in order to save one file.
-  3. Move the notation DOWN, below both callers, where either may import it.
-
-This is (3). Nothing in here touches a network, a model, a database or a config
-value; it is string arithmetic over one value at a time, which is exactly the
-property that makes it safe to sit underneath both. The import boundary is
-unchanged: `pipeline.agents.profile` imports from here, `pipeline.column_tags`
-imports from here, and neither imports the other.
+It sits under `pipeline` rather than `pipeline.agents` because both the profiler
+and `pipeline.column_tags` need it and `pipeline.run` may never import the agents
+(AGENTS.md invariant 1). Nothing here touches a network, model, database or
+config — string arithmetic over one value at a time — which is what makes it safe
+underneath both.
 
 INTERPRETATION IS DELIBERATELY NOT HERE. What '##/##/#*4' MEANS — a date, a
 person's name, free text — is a judgement, and the two callers make it
