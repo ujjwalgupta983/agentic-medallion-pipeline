@@ -42,8 +42,10 @@ runs (totals 1.70–1.81s), not the fastest:
 | `make tags` | re-derives `bronze.column_tags` from what has landed — no key, no network |
 | `make health` | the run log as a dashboard: `gold.pipeline_health`, one row per stage |
 | `make agent-cost` | loads the committed agent artefacts into `public.agent_runs` and reports the spend |
-| `make agents` | re-runs the LLM agents (needs `OPENROUTER_API_KEY`) |
+| `make agents` | re-runs the classification agent (needs `OPENROUTER_API_KEY`) |
 | `make agents-dry` | the deterministic half only — no key, no network |
+| `make quality` | the data-quality agent: profile bronze, propose rules (needs a key) |
+| `make quality-dry` | the profile only — no key, no network |
 | `make eval-live` / `make eval-ablation` | re-score against the live model, or A/B the ablations (needs a key) |
 | `uv run python -m analysis.duplicates` | the duplicate-claims investigation |
 | `uv run python -m pipeline.run --stage silver` | one stage |

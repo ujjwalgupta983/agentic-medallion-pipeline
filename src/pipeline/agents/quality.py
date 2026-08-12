@@ -488,14 +488,16 @@ def _main(argv: list[str] | None = None) -> int:
     """`python -m pipeline.agents.quality`.
 
     Kept here rather than folded into `pipeline.agents.run` so the two agents
-    stay independently runnable while three people are editing the repo. The
-    Makefile target this wants is:
+    stay independently runnable while three people are editing the repo.
 
-        quality:       ## profile bronze and propose DQ rules (needs OPENROUTER_API_KEY)
-        \tuv run python -m pipeline.agents.quality
-
-        quality-dry:   ## the profile only — no key, no network
-        \tuv run python -m pipeline.agents.quality --dry-run
+    `make quality` and `make quality-dry` reach it. Those targets described
+    themselves in this docstring for some time before either existed, which made
+    the second agent findable only by someone already reading this file — a
+    docstring that specifies a target is not a target, and `make help` is where
+    people look for what a repo can do. `quality-dry` needs no key and no
+    network: it prints the profile that would have been sent to the model, which
+    is also the honest way to see what the agent is given before deciding whether
+    its answer was worth the call.
     """
     import argparse
     import sys

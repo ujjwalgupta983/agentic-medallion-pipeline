@@ -474,10 +474,54 @@ make clean && make up && make run && make test-all      # back to 692 passed
 
 ---
 
+## Do you need an OpenRouter key?
+
+**No.** Every step above — 0 through 16 — was run with `OPENROUTER_API_KEY` unset, and
+that is the design rather than a convenience: `pipeline.run` never imports
+`pipeline.agents`, and `tests/test_run.py` asserts the import graph, because a docstring
+is not a constraint. The agents' output is a committed CSV that silver reads off disk
+like any other seed.
+
+Exactly three targets need a key, and each fails legibly and non-zero without one rather
+than hanging or half-running:
+
+| Target | Without a key |
+|---|---|
+| `make agents` | prints the deterministic split (39 of 70 by code), then `cannot reach a model: OPENROUTER_API_KEY is not set` and points at `make agents-dry`. Exit 1. |
+| `make quality` | same, via `llm.complete`. Exit 1. |
+| `make eval-live` / `make eval-ablation` | records the variant with an `error` field rather than a score, so "never ran" stays distinguishable from "scored 0". Exit 1. |
+
+The keyless equivalents cover the same ground for a reviewer:
+
+```bash
+make agents-dry     # the classification agent's deterministic half — 39 of 70 labels
+make quality-dry    # the data-quality agent's input: the full bronze profile
+make eval           # scores the classification prompt off a committed cassette
+```
+
+`make quality-dry` is the interesting one. It prints the profile that *would* have been
+sent to the model — per-column null and disguised-null rates, sentinels, length
+percentiles and value shapes — which is how you judge whether the agent's answer was
+worth the call without making it. Sample of what it shows for `sla_hours`:
+
+```
+COLUMN sla_hours
+  missing    : null=0 blank=2040 disguised=3086 (30.0%) total_missing=30.0%
+  sentinels  : 'N/A'=1032 'NULL'=14
+  numeric*   : parses=7194 min=-1 max=999 mean=104.0
+  top values : ''=2040 '48'=1267 '24'=1252 '8'=1238 '4'=1194 '72'=1193 'N/A'=1032 '999'=557 '0'=484
+  shapes     : '##'=3712 '#'=2916 ''=2040 'A/A'=1032 '###'=557 'A*4'=14 '-#'=9
+```
+
+`.env.example` documents the variable, but nothing in Python reads a `.env` file — there
+is no dotenv dependency. docker compose reads it for `${TURGON_PG_PORT}` substitution;
+set the key yourself with `export OPENROUTER_API_KEY=sk-or-...` if you want the three
+live targets.
+
 ## What is deliberately not testable here
 
-- `make agents`, `make eval-live`, `make eval-ablation` need `OPENROUTER_API_KEY` and make
-  real network calls. Nothing else in the repo does — that separation is why `make run`
-  works on a plane, and CI runs no step that reads a secret.
 - The two ablation prompts have never been scored against a live model. `make eval`
-  reports them as `NOT SCORED: no recorded reply` rather than as 0%.
+  reports them as `NOT SCORED: no recorded reply` rather than as 0%, because a variant
+  that never ran and a variant that scored nothing are different claims.
+- CI runs no step that reads a secret, so nothing above is covered by a green build that
+  would not also be covered on a laptop with no key.
