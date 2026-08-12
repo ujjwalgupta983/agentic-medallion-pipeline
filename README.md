@@ -30,9 +30,10 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 
 | Command | What it does |
 |---|---|
-| `make run` | the pipeline: bronze → silver → gold |
-| `make test` | 539 unit tests — **no database needed** |
-| `make test-all` | 792 tests including integration |
+| `make run` | the pipeline: bronze → silver → gold. Deterministic, no key, no network |
+| `make ingest` | **one command for an operator**: `make run`, then report or investigate what changed |
+| `make test` | 543 unit tests — **no database needed** |
+| `make test-all` | 799 tests including integration |
 | `make coverage` | statement coverage — **94%** over 3,202 statements |
 | `make lint` | `ruff check` + `mypy`, including complexity and length limits |
 | `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
@@ -42,6 +43,30 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 | `make triage-dry` | the drift report and every diagnostic tool's answer — no key, no network |
 | `make agents-dry` / `make quality-dry` | each agent's deterministic half — no key, no network |
 | `uv run python -m analysis.duplicates` | the duplicate-claims investigation |
+
+**One command, without a model in the load path.** `make ingest` runs `make run` unchanged, then
+reads what the load recorded and only reaches for an agent when there is something new to decide:
+
+```
+$ make ingest                     # steady state
+  ... the usual PIPELINE SUMMARY ...
+  WHAT THE LOAD FOUND
+  Nothing owed: no new labels, no flag moved past the threshold.      exit 0
+
+$ make ingest                     # a delivery with two unseen category labels
+  2 label(s) the seed has never decided: 'Drone Inspection', 'EV Charger'
+  Classifying 2 new label(s) ...
+  seeds/category_map.csv HAS CHANGED AND IS NOT YET APPLIED.
+      git diff seeds/category_map.csv                                 exit 2
+```
+
+Exit **2** means a human owes the pipeline something, which is what makes it schedulable. Detection
+costs nothing and needs no key — asserted by a test that breaks the network client and checks
+detection still answers. `make ingest-dry` never calls a model even with a key set.
+
+It deliberately **does not apply** the new mappings and carry on. The eval harness measured the
+model's single wrong answer arriving at confidence **1.00**, so "apply whatever it was sure about" is
+precisely the rule that would have shipped it. You read `git diff seeds/`, then `make run` again.
 
 A full step-by-step manual test with the real output of every command is in
 **[`docs/MANUAL-TEST.md`](docs/MANUAL-TEST.md)**.
@@ -80,7 +105,7 @@ redelivery with a *changed* value is counted and named rather than silently drop
 
 **Silver — what it means.** 22 typed columns and exactly the same 10,280 rows, asserted every run.
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — which is what makes 539 of the tests run without Postgres.
+database** — which is what makes 543 of the tests run without Postgres.
 
 **Gold — what the business asks.** Three plain views. No metric ships without its coverage on the
 same row, and `gold.verify()` re-derives each view's denominator at build time, because a row
@@ -359,7 +384,7 @@ the evidence disappears with the rows. So silver records the claim, flags it, an
 
 ## Verification
 
-**792 tests pass at 94% statement coverage.** `make test` runs 539 of them with no database in ~10
+**799 tests pass at 94% statement coverage.** `make test` runs 543 of them with no database in ~10
 seconds. `make lint` gates complexity and statement count, not just style — 212 functions, median 12
 lines. CI runs three jobs on every push, asserts idempotency by running the pipeline twice, and
 recomputes the coverage number below so it cannot go stale.

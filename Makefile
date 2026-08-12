@@ -1,11 +1,22 @@
-.PHONY: up down run tags test test-all coverage lint health agents agents-dry agent-cost \
-        quality quality-dry triage triage-dry clean eval eval-live eval-ablation
+.PHONY: up down run ingest ingest-dry tags test test-all coverage lint health agents \
+        agents-dry agent-cost quality quality-dry triage triage-dry clean eval eval-live \
+        eval-ablation
 
 up:            ## start Postgres and wait for it to be healthy
 	docker compose up -d --wait
 
 run:           ## bronze -> silver -> gold
 	uv run python -m pipeline.run
+
+# ONE COMMAND for an operator. `run` is the machine and stays deterministic and
+# offline; this is the person standing next to it. It loads, then reports what a
+# deterministic rule cannot settle, and only reaches for a model when there is
+# something new to decide. Exit 2 means a human owes the pipeline something.
+ingest:        ## load, then report or investigate what changed (uses a key only if needed)
+	uv run python -m pipeline.ingest
+
+ingest-dry:    ## load and report only — never calls a model, even with a key set
+	uv run python -m pipeline.ingest --dry-run
 
 tags:          ## opt-in: derive bronze.column_tags from what has landed (no key, no network)
 	uv run python -m pipeline.column_tags
