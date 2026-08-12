@@ -1,10 +1,11 @@
 name: CI
 
-# Two jobs, deliberately. `unit` is the 423 database-free tests in ~9s, so a
-# broken transform is reported before the runner has finished pulling Postgres.
-# `full` is everything, and is the only place the idempotency claim is checked.
-# They run in parallel rather than gated on one another: the fast job exists to
-# arrive early, not to save runner minutes.
+# Three jobs, deliberately, declared cheapest first. `lint` is ruff and mypy over
+# a tree with no services attached. `unit` is the 423 database-free tests in ~9s,
+# so a broken transform is reported before the runner has finished pulling
+# Postgres. `full` is everything, and is the only place the idempotency claim is
+# checked. All three run in parallel rather than gated on one another: the fast
+# jobs exist to arrive early, not to save runner minutes.
 
 on:
   push:
@@ -23,6 +24,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Its own job rather than a step in `unit`, which would have been the cheaper
+  # thing to write and the wrong one. As a step it has to sit either before the
+  # tests, where one import-order nit buries the verdict on all 423 of them, or
+  # after, where a single test failure buries the lint verdict — one signal lost
+  # per push, whichever way round. As a job it costs a second `uv sync` against a
+  # warm cache and returns both. That is the trade this file already makes
+  # between `unit` and `full`: runner minutes are not the currency, latency to a
+  # useful answer is. It is declared first because GitHub lists the checks in
+  # declaration order and this is the one that finishes first.
+  #
+  # It runs `make lint` rather than spelling out ruff and mypy, so the command a
+  # contributor runs locally and the command that gates the branch cannot drift
+  # apart — and the reasoning for what that target does and does not check
+  # (notably: no `ruff format`) lives next to it in the Makefile, once.
+  lint:
+    name: ruff + mypy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      # --all-extras because ruff and mypy live in the `dev` optional-dependency
+      # group; see the note on the same step in `unit` for why nothing is pinned.
+      - name: install (Python 3.12, per requires-python)
+        run: uv sync --all-extras --python 3.12
+
+      # Neither tool opens a socket, so this job needs no service and no secret.
+      - name: ruff check + mypy
+        run: make lint
+
   unit:
     name: unit tests (no database)
     runs-on: ubuntu-latest

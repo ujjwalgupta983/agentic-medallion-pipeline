@@ -13,38 +13,45 @@ from a real agent run and named as one. None are estimates.
 
 ```bash
 docker compose up -d --wait     # Postgres 16 on host port 5434
-make run                        # bronze -> silver -> gold, ~1.4s
+make run                        # bronze -> column_tags -> silver -> gold, ~1.8s
 ```
 
-That's it. No API key, no network. The run below is the median of 5 steady-state runs (total
-1.28–1.54s), not the fastest:
+That's it. No API key, no network. The numbers below are per-stage medians of 5 steady-state
+runs (totals 1.70–1.81s), not the fastest:
 
 ```
-  stage   status       rows in   rows out  seconds
-  bronze  ok            10,280          0     0.46
+  stage        status       rows in   rows out  seconds
+  bronze       ok            10,280          0     0.42
       inserted=0 already_present=10280 malformed=0 content_changed=0 table_total=10280
-  silver  ok            10,280     10,280     0.86
-      flagged=8161 clean=2119
-  gold    ok            10,259      3,413     0.04
+  column_tags  ok            10,280          0     0.47
+      tags=13 new=0 changed=0 unchanged=13 overridden=0 pii=4 undecided=1
+  silver       ok            10,280     10,280     0.81
+      flagged=8161 clean=2119 drift=none vs run 539
+  gold         ok            10,259      3,413     0.03
       ops_scorecard=3150 sla_performance=72 cost_by_building=191
   grain gate: bronze 10,280 == silver 10,280  OK
-  total:      1.36s
+  total:      1.75s
 ```
 
 | Command | What it does |
 |---|---|
-| `make test` | 423 unit tests — **no database needed** |
-| `make test-all` | 556 tests including integration |
+| `make test` | 490 unit tests — **no database needed** |
+| `make test-all` | 692 tests including integration |
+| `make lint` | `ruff check` + `mypy` — no database, no key |
 | `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
+| `make tags` | re-derives `bronze.column_tags` from what has landed — no key, no network |
+| `make health` | the run log as a dashboard: `gold.pipeline_health`, one row per stage |
+| `make agent-cost` | loads the committed agent artefacts into `public.agent_runs` and reports the spend |
 | `make agents` | re-runs the LLM agents (needs `OPENROUTER_API_KEY`) |
 | `make agents-dry` | the deterministic half only — no key, no network |
 | `make eval-live` / `make eval-ablation` | re-score against the live model, or A/B the ablations (needs a key) |
 | `uv run python -m analysis.duplicates` | the duplicate-claims investigation |
 | `uv run python -m pipeline.run --stage silver` | one stage |
 
-CI (`.github/workflows/ci.yml`) runs both test jobs and `make eval` on every push, and
-asserts idempotency by running the pipeline twice and checking the second run inserted
-nothing. No job reads a secret, because nothing that runs there needs one.
+CI (`.github/workflows/ci.yml`) runs three jobs on every push — `lint`, `unit` (the
+database-free tests plus `make eval`), and `full` — and asserts idempotency by running the
+pipeline twice and checking the second run inserted nothing. No job reads a secret, because
+nothing that runs there needs one.
 
 ---
 
@@ -57,9 +64,10 @@ flowchart LR
   subgraph pipe["THE PIPELINE — make run · no API key · no network"]
     direction LR
     B["BRONZE<br/>what arrived<br/><br/>JSONB, keyed by name<br/>nothing cast or trimmed"]
+    T["COLUMN_TAGS<br/>what it looks like<br/><br/>type, PII hint, sensitivity<br/>derived from value shapes"]
     S["SILVER<br/>what it means<br/><br/>22 typed columns<br/>bad field blanked and flagged"]
-    G["GOLD<br/>what is asked<br/><br/>3 views, each with<br/>its own denominator"]
-    B --> S --> G
+    G["GOLD<br/>what is asked<br/><br/>3 business views, each with<br/>its own denominator"]
+    B --> T --> S --> G
   end
 
   subgraph off["THE AGENTS — make agents · run once, by a human"]
@@ -471,8 +479,12 @@ every partition.
 committed later with a lower id).
 
 **What I'd add, not change:** an orchestrator once there's a schedule and an SLA to miss — today
-`run.py` *is* the DAG, in one screen. And a real dimensional model: at 21 buildings, 7 vendors and
-12 categories these are lookup joins, not dimensions.
+`run.py` *is* the DAG, in one screen. And a real dimensional model: at 18 buildings, 7 vendors and
+14 category members these are lookup joins, not dimensions — the star they would become is
+specified in [`docs/dimensional-model.md`](docs/dimensional-model.md), along with the one thing
+that document found by writing it down: `dim_category` is *already* a Type 1 dimension by accident,
+because silver stores the canonical rather than the raw label and the load is `TRUNCATE` + `INSERT`,
+so editing the seed silently restates history and `gold.verify()` cannot see it.
 
 **Embeddings?** Measured as the wrong tool *here*: our hard cases are 1–2 word strings where cosine
 similarity is noisiest, and it wouldn't fix the closed-set problem either. Embeddings are for
@@ -537,15 +549,17 @@ speculative complexity) · a star schema.
 - **The two ablation prompts have never been run.** They exist, `make eval-ablation` scores them,
   and nobody has spent the key. So "the escape hatches and the confidence instruction are
   load-bearing" is still a claim the prompt makes about itself.
-- **`ruff` and `mypy` are configured and clean but nothing runs them.** No `make lint`, no lint job
-  in CI. Discipline plus configuration, minus enforcement.
+- **Formatting is not enforced, by decision.** `ruff check` and `mypy` are, via `make lint` and a CI
+  job. `ruff format` is not: it would reflow 20 of 44 files, because `line-length = 100` is a
+  ceiling to the checker and a target to the formatter, and this code is hand-wrapped nearer 88.
 - **Silver still reads the whole table into memory** — `fetchall()` into a DataFrame, ~9 MB here and
   the first thing that breaks at scale (see §3). Deliberate; the fix is a loop change, not a rewrite.
-- **Human-in-the-loop is a convention, not a gate.** `decided_by` and the pull request record who
-  approved what, but nothing in `load_category_map` refuses a low-confidence model row.
-- **~40 comments hard-code counts from this one delivery** ("4,505 rows", "43.8%"). The moment a
-  second file lands they become confidently wrong. The repo does this right in exactly one place —
-  `MIN_CREATED_AT_PARSED` is a measurement that fails loudly — and has not generalised it.
+- **The derived PII rule abstains on `assigned_to`, and the hand-written list is right.** The
+  `column_tags` stage types columns from their value shapes and agrees with `PII_COLUMNS` on 11 of
+  13; it over-tags `building` (`'Main Office'` and `'Alex Garcia'` are the same shape) and returns
+  NULL rather than FALSE on `assigned_to`, where the PII is a minority value — `'Joe (in-house)'` on
+  997 rows, 1 of 7 labels. A dominance rule is a majority statistic and cannot see that. The tag
+  table is a floor no new column falls through, not a replacement for the declared list.
 - Entity extraction from descriptions is cut though the brief's agent (c) bullet names it;
   `assigned_to` gets no canonicalisation — and it looks like a *second* fabricated signal, since
   PestPro Services (a pest vendor) holds 1,001 tickets of which only ~84 are pest-related.
@@ -559,10 +573,15 @@ each, is in [`docs/REVIEW.md`](docs/REVIEW.md).
 
 ```
 data/raw_tickets.csv          the source, unmodified
-sql/schema.sql                bronze + the shared run log
+sql/schema.sql                bronze + the shared run log + per-run flag counts
 sql/silver.sql                silver DDL — CHECK constraints ARE the validation layer
-sql/gold.sql                  three views, each with its denominator
+sql/gold.sql                  three business views, each with its denominator,
+                              plus gold.pipeline_health over the run log
+sql/column_tags.sql           bronze.column_tags — what landed, typed and tagged
+sql/agent_runs.sql            public.agent_runs — what the agents cost
 src/pipeline/bronze.py        landing: JSONB, keyed by name
+src/pipeline/shapes.py        the value-shape alphabet, shared by the tagger and the profiler
+src/pipeline/column_tags.py   landing-time metadata tagging, derived from shapes
 src/pipeline/transform.py     ALL cleaning — pure, no database, testable without Postgres
 src/pipeline/silver.py        load + the grain invariant
 src/pipeline/gold.py          view application + verification
@@ -571,12 +590,14 @@ src/pipeline/agents/          profiler, two agents, OpenRouter client, prompt lo
 src/pipeline/agents/evaluate.py   the eval harness — regression first, accuracy second
 src/pipeline/agents/cassette.py   record/replay, so `make eval` needs no key
 prompts/*.md                  the prompts, versioned and reviewable — v2 plus two ablations
-seeds/category_map.csv        70 rows: 39 code, 30 model, 1 human — decided_by is recorded
+src/pipeline/agents/telemetry.py  loads the committed agent artefacts into public.agent_runs
+seeds/category_map.csv        70 rows: 39 code, 30 model, 1 human — decided_by is recorded;
+                              4 sub-floor rows carry a countersignature the gate reads
 analysis/duplicates.py        the investigation above
 tests/fixtures/               the frozen golden set and the replay cassette, with a README
                               explaining exactly which parts of it are records
-.github/workflows/ci.yml      two jobs; the second asserts idempotency by running twice
-tests/                        556 tests
+.github/workflows/ci.yml      three jobs; the last asserts idempotency by running twice
+tests/                        692 tests
 ```
 
-**556 tests pass.** `make test` runs 423 of them with no database, in 9 seconds.
+**692 tests pass.** `make test` runs 490 of them with no database, in 9 seconds.

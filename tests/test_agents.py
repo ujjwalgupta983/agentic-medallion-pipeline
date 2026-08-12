@@ -9,6 +9,7 @@ and hasn't quietly absorbed the world knowledge it is being measured against.
 
 from __future__ import annotations
 
+import csv
 import json
 from typing import Literal
 
@@ -242,6 +243,152 @@ def test_seed_records_who_decided_each_row(tmp_path):
     assert by["HVAC"]["decided_by"] == "code"
     assert by["Exterminator"]["decided_by"] == "model"
     assert by["Exterminator"]["tickets"] == "276"
+
+
+# --------------------------------------------------------------------------- #
+# Countersignatures must survive a regeneration
+#
+# `transform.load_category_map` gates on `countersigned_by`, and that column is
+# the only thing in the seed this program cannot produce — a human made it by
+# reading a row. `write_seed` rewrites the whole file, so without the carry-over
+# below the next `make agents` would delete every approval, re-close the gate on
+# four rows and send 517 tickets to `category_unmapped` with an exit code of 0.
+# A gate whose evidence a re-run deletes is not a gate.
+# --------------------------------------------------------------------------- #
+
+
+def _run(**canonical: str) -> cat.ClassificationRun:
+    """A run where the model decided everything passed in."""
+    return cat.ClassificationRun(decided_by_code={}, decided_by_model=dict(canonical))
+
+
+def test_write_seed_carries_a_countersignature_forward_across_a_regeneration(tmp_path):
+    """The whole point: regenerate the same answer, keep the human's name on it.
+
+    The second half of the test is the other half of the rule — `confidence` and
+    `reason` are the RUN's answers and are refreshed, so the seed can still
+    disagree with its own history. Only the human column is sticky.
+    """
+    path = tmp_path / "map.csv"
+    path.write_text(
+        "raw_value,canonical,decided_by,tickets,confidence,reason,"
+        "countersigned_by,countersign_reason\n"
+        "Misc,GENERAL,model,176,0.80,vague,ujjwal.gupta,eval says 4/4 sub-0.9 correct\n"
+    )
+    cat.write_seed(_run(Misc="GENERAL"), {"Misc": 176}, path)
+
+    rows = {r["raw_value"]: r for r in csv.DictReader(path.open(newline=""))}
+    assert rows["Misc"]["countersigned_by"] == "ujjwal.gupta"
+    assert rows["Misc"]["countersign_reason"] == "eval says 4/4 sub-0.9 correct"
+    assert rows["Misc"]["confidence"] == "1.00"  # this run's number, not the old one
+
+
+def test_a_countersignature_is_not_carried_onto_a_mapping_the_model_has_changed(tmp_path):
+    """A signature approves ONE mapping, not a raw_value forever.
+
+    If the model now says PLUMBING where the human approved GENERAL, carrying
+    the name across would stamp an unreviewed answer as reviewed and the gate
+    would wave it through — the exact laundering the gate exists to prevent.
+    The row is dropped back to unsigned so it has to be looked at again.
+    """
+    path = tmp_path / "map.csv"
+    path.write_text(
+        "raw_value,canonical,decided_by,tickets,confidence,reason,"
+        "countersigned_by,countersign_reason\n"
+        "Misc,GENERAL,model,176,0.80,vague,ujjwal.gupta,checked by hand\n"
+    )
+    cat.write_seed(_run(Misc="PLUMBING"), {"Misc": 176}, path)
+    rows = {r["raw_value"]: r for r in csv.DictReader(path.open(newline=""))}
+    assert rows["Misc"]["canonical"] == "PLUMBING"
+    assert rows["Misc"]["countersigned_by"] == ""
+    assert rows["Misc"]["countersign_reason"] == ""
+
+
+def test_a_first_run_writes_the_countersign_columns_empty_rather_than_omitting_them(tmp_path):
+    """A seed with no prior file still has the columns, so the shape is stable.
+
+    Omitting them when nothing is signed would make the header depend on the
+    data, and a reader that expects the column would then break on exactly the
+    seeds where nothing has been reviewed yet.
+    """
+    path = cat.write_seed(_run(Exterminator="PEST"), {"Exterminator": 276}, tmp_path / "map.csv")
+    reader = csv.DictReader(path.open(newline=""))
+    assert tuple(reader.fieldnames or ()) == cat.SEED_COLUMNS
+    row = next(reader)
+    assert row["countersigned_by"] == "" and row["countersign_reason"] == ""
+
+
+def test_read_countersignatures_ignores_a_seed_written_before_the_columns_existed(tmp_path):
+    """The committed seed predates this column; loading it must not crash."""
+    path = tmp_path / "old.csv"
+    path.write_text("raw_value,canonical,decided_by,tickets,confidence,reason\nMisc,GENERAL,"
+                    "model,176,0.80,vague\n")
+    assert cat.read_countersignatures(path) == {}
+    assert cat.read_countersignatures(tmp_path / "absent.csv") == {}
+
+
+def test_regenerating_the_committed_seed_keeps_every_signature_the_gate_depends_on(tmp_path):
+    """END TO END, against the real file rather than a fixture.
+
+    Copy the committed seed, replay the run that produced it, write it back, and
+    the mapping silver loads must be identical — same 54 entries, still nothing
+    withheld. This is the assertion that would have caught a `write_seed` that
+    silently dropped the column: the four sub-floor rows would fall out of the
+    map and the equality below would fail by 517 tickets' worth of keys.
+    """
+    from pipeline import transform as tf
+
+    path = tmp_path / "category_map.csv"
+    path.write_bytes(tf.CATEGORY_MAP_FILE.read_bytes())
+
+    committed = list(csv.DictReader(tf.CATEGORY_MAP_FILE.open(newline="", encoding="utf-8")))
+    run = cat.ClassificationRun(
+        decided_by_code={r["raw_value"]: r["canonical"] for r in committed
+                         if r["decided_by"] == "code"},
+        decided_by_model={r["raw_value"]: r["canonical"] for r in committed
+                          if r["decided_by"] != "code"},
+        confidence={r["raw_value"]: float(r["confidence"]) for r in committed},
+        reasons={r["raw_value"]: r["reason"] for r in committed},
+    )
+    cat.write_seed(run, {r["raw_value"]: int(r["tickets"]) for r in committed}, path)
+
+    signed = cat.read_countersignatures(path)
+    assert set(signed) == {"???", "Maintenance", "Misc", "Other"}
+    assert tf.load_category_map(path) == tf.load_category_map(tf.CATEGORY_MAP_FILE)
+
+
+def test_a_dry_run_writes_the_dry_run_file_and_never_the_reviewed_seed(tmp_path, monkeypatch):
+    """`make agents-dry` promises no key, no network and no harm. It kept two.
+
+    As written, `agents/run.py` called `write_seed(run, counts)` with no path, so
+    the default took over and the dry run overwrote the REVIEWED seed with only
+    what the deterministic rule decides — 39 rows in place of 70, dropping the 30
+    the model decided, the one a human overrode, and every countersignature the
+    confidence floor in `transform.load_category_map` admits its four sub-floor
+    rows on. `DRY_RUN_FILE` had existed since the first commit and was never
+    passed. Nothing raised: it needed no network call, exited 0, and printed the
+    path it had just clobbered.
+
+    Asserting the dry-run file exists is the weaker half of this test. The half
+    that matters is that the committed seed is byte-identical afterwards.
+    """
+    from pipeline.agents import run as agent_run
+
+    seed = tmp_path / "category_map.csv"
+    seed.write_bytes(cat.SEED_FILE.read_bytes())
+    before = seed.read_bytes()
+
+    monkeypatch.setattr(cat, "SEED_FILE", seed)
+    monkeypatch.setattr(cat, "DRY_RUN_FILE", tmp_path / "category_map.dry_run.csv")
+    monkeypatch.setattr(cat, "load_labels_from_db", lambda: [("Plumbing", 12), ("A/C", 9)])
+
+    assert agent_run.main(["--dry-run"]) == 0
+    assert cat.DRY_RUN_FILE.exists(), "the dry run wrote nothing anywhere"
+    assert seed.read_bytes() == before, (
+        "a dry run rewrote seeds/category_map.csv. It knows only what the "
+        "deterministic rule decides, so every model row, the human override and "
+        "every countersignature in the reviewed seed were just discarded."
+    )
 
 
 @pytest.mark.integration

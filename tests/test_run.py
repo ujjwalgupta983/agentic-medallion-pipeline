@@ -34,10 +34,19 @@ BUSINESS_ROWS = 10_259
 # Everything `pipeline.run` reaches, directly or transitively. Listed rather than
 # discovered so that adding a module to the pipeline is a deliberate act that
 # shows up in this file's diff.
+#
+# `shapes.py` is on this list for the reason the list exists. Its contents were
+# lifted OUT of agents/profile.py so the column_tags stage could use the same
+# value-shape notation the profiler uses — the tempting alternative being to
+# import the agent, which is the exact thing these tests forbid. Moving shared
+# code down is how that boundary is respected rather than negotiated, and the
+# module now has to satisfy the same no-network proof as every other stage.
 PIPELINE_MODULES = (
     "run.py",
     "gold.py",
     "silver.py",
+    "column_tags.py",
+    "shapes.py",
     "bronze.py",
     "transform.py",
     "db.py",
@@ -119,12 +128,18 @@ def test_importing_the_entrypoint_does_not_pull_in_the_agents():
 def test_the_summary_table_reports_every_stage():
     report = run.PipelineReport(requested=run.STAGES)
     report.add(run.StageReport("bronze", "ok", 10_280, 0, 0.4, "already_present=10280"))
+    report.add(run.StageReport("column_tags", "ok", 10_280, 13, 0.5, "tags=13 pii=4"))
     report.add(run.StageReport("silver", "ok", 10_280, 10_280, 1.2, "flagged=8161"))
     report.gate = "bronze 10,280 == silver 10,280  OK"
     rendered = report.finish().render()
 
-    for expected in ("bronze", "silver", "gold", "10,280", "grain gate", "skipped"):
+    for expected in ("bronze", "column_tags", "silver", "gold", "10,280", "grain gate", "skipped"):
         assert expected in rendered
+    # The longest stage name must not push its own numbers out of the columns the
+    # header promises. Checked on the rendered text because that is the artefact a
+    # reviewer reads, and an 8-wide field silently broke it when the name grew.
+    header, *rows = [ln for ln in rendered.splitlines() if "ok" in ln or "status" in ln]
+    assert all(ln.index("ok") == header.index("status") for ln in rows), rendered
     # A stage that never ran must say so rather than being absent — an omitted
     # row reads as "fine", which is the one thing it is not.
     assert [s.status for s in report.stages if s.name == "gold"] == ["skipped"]
@@ -196,6 +211,14 @@ def test_the_whole_pipeline_runs_and_reports_each_stage(idle):
     assert by_name["silver"].rows_out == EXPECTED_ROWS
     assert by_name["gold"].rows_in == BUSINESS_ROWS
     assert by_name["gold"].rows_out == 3_413  # 3150 + 72 + 191 aggregate rows
+
+    # The tagger reads every landed row and reports one tag per column, so its
+    # rows_in is bronze's population and its detail names the 13 columns of the
+    # one delivery. rows_out is deliberately NOT asserted: it is the number of
+    # tags this run WROTE, which is 13 on a fresh database and 0 on a re-run —
+    # that is the idempotency, and pinning it here would forbid one of the two.
+    assert by_name["column_tags"].rows_in == EXPECTED_ROWS
+    assert "tags=13" in by_name["column_tags"].detail
 
     assert report.gate == f"bronze {EXPECTED_ROWS:,} == silver {EXPECTED_ROWS:,}  OK"
 
@@ -426,8 +449,16 @@ def test_every_stage_is_recorded_in_the_run_log(idle):
 
     stages = [r[0] for r in rows]
     assert set(stages) == set(run.STAGES), f"missing stage rows: {rows}"
-    # bronze before silver before gold, whatever else landed in between.
-    assert stages.index("bronze") < stages.index("silver") < stages.index("gold")
+    # bronze before column_tags before silver before gold, whatever else landed
+    # in between. column_tags belongs in this order and not merely in this set:
+    # it describes what LANDED, so it has to run after the landing and before
+    # anything downstream projects a column it has not classified.
+    assert (
+        stages.index("bronze")
+        < stages.index("column_tags")
+        < stages.index("silver")
+        < stages.index("gold")
+    )
 
     for stage in run.STAGES:
         recorded = [r for r in rows if r[0] == stage]

@@ -16,10 +16,10 @@ TWO PROPERTIES CARRY THE WHOLE AGENT.
    document once. Agent (c) is O(distinct labels); a naive row-level quality
    agent would be O(rows) and would cost more than the engineer it replaces.
 
-   Memory is bounded too, not just the output. `_BoundedCounter` stops learning
-   new keys past a cap, so a `description` column with 10M distinct values costs
-   the same as one with 200 — see its docstring for what that approximates and
-   what stays exact.
+   Memory is bounded too, not just the output. `shapes.BoundedCounter` stops
+   learning new keys past a cap, so a `description` column with 10M distinct
+   values costs the same as one with 200 — see its docstring for what that
+   approximates and what stays exact.
 
 2. IT SENDS THE PROFILE, NEVER THE ROWS. No PII leaves the database. Columns in
    `PII_COLUMNS` contribute their statistics — null rate, cardinality, length
@@ -33,6 +33,13 @@ all. `created_at` has 10,280 nearly distinct strings and a top-20 list of them
 says nothing; as shapes it collapses to exactly the seven layouts transform.py
 parses plus a bare unix epoch, and the epoch is instantly visible as `#*10`
 (501 rows) rather than hidden among 10,280 unique-looking strings.
+
+The shape NOTATION itself now lives in `pipeline.shapes`, one level below this
+package. It was moved there so `pipeline.column_tags` could tag columns at
+landing using the same layouts this profile reports, without the pipeline having
+to import an agent — see that module's docstring for the two alternatives that
+were rejected. Nothing about the notation changed in the move, and
+`profile.value_shape` is still the name callers here use.
 """
 
 from __future__ import annotations
@@ -45,9 +52,19 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from pipeline import shapes
 from pipeline.config import SOURCE_COLUMNS
+from pipeline.shapes import value_shape
 
 log = logging.getLogger(__name__)
+
+# Re-exported under the names this module has always used. The implementation
+# moved to pipeline.shapes so the landing-time tagger could share it; the SURFACE
+# did not move, because every caller and test here names `profile.value_shape`
+# and `profile.MAX_SHAPE_CHARS`, and a refactor that renames a public thing to
+# tidy an import is a refactor that broke something for nothing.
+MAX_SHAPE_CHARS = shapes.MAX_SHAPE_CHARS
+_BoundedCounter = shapes.BoundedCounter
 
 # --------------------------------------------------------------------------- #
 # Knobs. Every one of these bounds the SIZE of the output, which is the point.
@@ -56,16 +73,28 @@ log = logging.getLogger(__name__)
 TOP_VALUES = 20
 TOP_SHAPES = 10
 
-# Past this many distinct values a column stops learning new ones. 5,000 is far
-# above every column in this file (the widest is `description` at ~9,700 — see
-# the note in _BoundedCounter about what saturation costs) and small enough that
-# a pathological column cannot exhaust memory.
+# Past this many distinct values a column stops learning new ones. Three columns
+# here do cross it — ticket_id, created_at and cost all saturate and report
+# `distinct` as `>= 5000`. That is the designed behaviour and not a defect: see
+# the note in shapes.BoundedCounter for what saturation costs and why the top-20
+# it feeds is still right. The cap sits here so a pathological column cannot
+# exhaust memory, and low enough that the bound is real on this table rather than
+# theoretical.
+#
+# An earlier version of this comment said 5,000 was "far above every column in
+# this file (the widest is `description` at ~9,700)", which contradicted itself
+# and was wrong twice over: description tracks 1,733 and is the FOURTH widest,
+# and nothing here is near 9,700. A reader who believed it would have trusted
+# three `distinct` figures that are floors. Which columns saturate is now
+# measured rather than remembered — see
+# test_the_bounded_counter_cap_is_not_above_every_column_three_saturate_it in
+# tests/test_profile_expectations.py.
 MAX_TRACKED_DISTINCT = 5_000
 MAX_TRACKED_SHAPES = 500
 
-# Truncations. A single 4 KB description must not be able to inflate the profile.
+# Truncation of VALUES. The matching cap on shapes is MAX_SHAPE_CHARS, above.
+# A single 4 KB description must not be able to inflate the profile.
 MAX_VALUE_CHARS = 32
-MAX_SHAPE_CHARS = 24
 
 # A top-20 list is only worth its 400 bytes of prompt if those twenty values
 # are actually most of the column. On `ticket_id` they cover 0.4% of rows and
@@ -73,7 +102,10 @@ MAX_SHAPE_CHARS = 24
 # finding. So the test is COVERAGE, not cardinality — and unlike a distinct-count
 # ratio it still works when the bounded counter has saturated and no longer
 # knows the true cardinality. Sentinels are reported separately either way, so
-# the 22 tickets whose id is 'N/A' stay visible even when the values are cut.
+# the 22 tickets with a broken id — 9 'N/A', 8 blank, 5 'NULL' — stay visible
+# even when the values are cut. Both coverages and the 22 are asserted against
+# the live table in tests/test_profile_expectations.py; a floor is only obviously
+# right while the two cases it separates stay two orders of magnitude apart.
 TOP_VALUE_COVERAGE_MIN = 0.05
 
 # Soft ceiling for the rendered profile. Not enforced — exceeded means the
@@ -84,6 +116,18 @@ PROFILE_SIZE_BUDGET = 12_000
 # `submitted_by` (person names) and `description` (free text); `assigned_to` is
 # names by the same argument and `resolution_notes` is free text by the same
 # argument, so both are included rather than waiting to be named.
+#
+# DECLARED, and still declared on purpose now that bronze.column_tags derives the
+# same judgement from the shape histogram at landing. Measured against this list
+# on the delivered file, the derived rule agrees on 11 of the 13 columns: it
+# reaches submitted_by, description and resolution_notes on the evidence alone,
+# over-tags `building` (52.6% of its values are shaped like a capitalised name
+# pair; 'Main Office' and 'Alex Garcia' are both 'Aaaa Aa*5'), and ABSTAINS on
+# assigned_to, whose seven distinct vendor labels type as `mixed`. One of those
+# seven is 'Joe (in-house)' on 997 rows, so this list is right about assigned_to
+# and the shape rule cannot get there: PII is a minority-value property and shape
+# dominance is a majority statistic. Nothing here reads the table — a profiler
+# that needed a database connection to know what to withhold would fail open.
 PII_COLUMNS: frozenset[str] = frozenset(
     {"submitted_by", "assigned_to", "description", "resolution_notes"}
 )
@@ -91,7 +135,11 @@ PII_COLUMNS: frozenset[str] = frozenset(
 # The disguised-null vocabulary, matched case-insensitively on the stripped
 # value. These are values that a database reports as present and a human reads
 # as absent, and the gap between those two readings is most of what "the data is
-# messy" means: `cost` is 0% NULL and 36.2% missing.
+# messy" means: `cost` is 0% NULL and 35.3% missing by this vocabulary — silver's
+# stricter reading, which also refuses -1 and -999, makes it 37.2%. Both counts
+# are pinned in tests/test_profile_expectations.py; quote neither without saying
+# whose definition it uses. (This comment said 36.2% until it was measured, which
+# is neither figure.)
 SENTINELS: frozenset[str] = frozenset(
     {
         "n/a", "na", "#n/a", "null", "none", "nil", "nan", "not available",
@@ -106,100 +154,8 @@ SENTINELS: frozenset[str] = frozenset(
 
 
 # --------------------------------------------------------------------------- #
-# Value shapes
+# Statistics over one column
 # --------------------------------------------------------------------------- #
-
-
-def value_shape(text: str) -> str:
-    """Collapse a value to its LAYOUT: digits to '#', letters to 'a'/'A'.
-
-    Runs of four or more identical symbols compress to `x*n`, which is what
-    separates a date from an epoch:
-
-        '02/14/2025'  ->  '##/##/#*4'
-        '1726547768'  ->  '#*10'
-        '$1,234.56'   ->  '$#,###.##'
-        'Jane Doe'    ->  'Aaaa Aaa'
-
-    Punctuation and spacing survive verbatim, so a leading space or a stray
-    comma is visible rather than normalised away — the profile's job is to show
-    the mess, not to tidy it.
-
-    `x*n` rather than the more obvious `x{n}`: the prompt loader treats `{word}`
-    as a placeholder and refuses to render a template that still contains one,
-    so a brace-based notation makes every profile look like a half-filled
-    prompt. Caught by that check firing on 130 "placeholders" named '4'.
-    """
-    symbols: list[str] = []
-    for ch in text:
-        if ch.isdigit():
-            symbols.append("#")
-        elif ch.isalpha():
-            symbols.append("A" if ch.isupper() else "a")
-        elif ch.isspace():
-            symbols.append(" ")
-        else:
-            symbols.append(ch)
-
-    out: list[str] = []
-    i = 0
-    while i < len(symbols):
-        j = i
-        while j < len(symbols) and symbols[j] == symbols[i]:
-            j += 1
-        run = j - i
-        out.append(f"{symbols[i]}*{run}" if run >= 4 else symbols[i] * run)
-        i = j
-
-    shape = "".join(out)
-    return shape[:MAX_SHAPE_CHARS] + "..." if len(shape) > MAX_SHAPE_CHARS else shape
-
-
-# --------------------------------------------------------------------------- #
-# Bounded counting — what makes the memory claim true rather than aspirational
-# --------------------------------------------------------------------------- #
-
-
-class _BoundedCounter:
-    """A Counter that stops learning new keys once it holds `cap` of them.
-
-    Without this the profiler is O(1) in OUTPUT but O(distinct) in MEMORY, and
-    on a free-text column at 10M rows those are the same thing. With it the
-    worst case is fixed regardless of input.
-
-    What stays exact: the count of every key that got tracked. An existing key
-    always increments, so 'N/A' is never undercounted once it has been seen.
-
-    What becomes approximate: `distinct`, which is reported as a lower bound
-    (`distinct_is_lower_bound`), and in principle the top-20, if a value first
-    appeared after 5,000 others and then became frequent. That is the standard
-    heavy-hitters trade and it is a good one here — a value common enough to
-    matter for a data-quality rule is overwhelmingly likely to occur inside the
-    first 5,000 distinct values seen. Reported honestly rather than hidden: the
-    render says `>= 5000` when saturated.
-    """
-
-    def __init__(self, cap: int) -> None:
-        self.cap = cap
-        self.counts: Counter[str] = Counter()
-        self.untracked = 0
-
-    def add(self, key: str) -> None:
-        if key in self.counts or len(self.counts) < self.cap:
-            self.counts[key] += 1
-        else:
-            self.untracked += 1
-
-    @property
-    def saturated(self) -> bool:
-        return self.untracked > 0
-
-    @property
-    def distinct(self) -> int:
-        return len(self.counts)
-
-    def top(self, n: int) -> list[tuple[str, int]]:
-        return self.counts.most_common(n)
 
 
 def _percentile(lengths: Counter[int], q: float) -> int:
@@ -322,8 +278,8 @@ class _Accumulator:
         self.nulls = 0
         self.blanks = 0
         self.sentinels: Counter[str] = Counter()
-        self.values = _BoundedCounter(MAX_TRACKED_DISTINCT)
-        self.shapes = _BoundedCounter(MAX_TRACKED_SHAPES)
+        self.values: shapes.BoundedCounter[str] = shapes.BoundedCounter(MAX_TRACKED_DISTINCT)
+        self.shapes: shapes.BoundedCounter[str] = shapes.BoundedCounter(MAX_TRACKED_SHAPES)
         self.lengths: Counter[int] = Counter()
         self.numeric_count = 0
         self.numeric_sum = 0.0

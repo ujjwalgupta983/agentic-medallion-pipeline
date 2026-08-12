@@ -49,6 +49,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from psycopg2.extensions import connection as Connection
+from psycopg2.extensions import cursor as Cursor
 from psycopg2.extras import Json, execute_values
 
 from pipeline.config import DATA_FILE, SOURCE_COLUMNS
@@ -339,6 +340,69 @@ ORDER BY incoming.source_row
 _PROBE_TEMPLATE = "(%(source_file)s, %(source_row)s, %(row_hash)s)"
 
 
+def _insert_batch(cur: Cursor, batch: list[dict[str, object]], page_size: int) -> int:
+    """Insert one batch and return how many rows were actually written.
+
+    The count is `cur.rowcount`, and `cur.rowcount` is the batch's insert count
+    only while the batch travels as ONE page. `execute_values` sends a separate
+    statement per page and leaves the cursor holding the last of them — psycopg2's
+    own docstring warns that afterwards "the cursor.rowcount property will not
+    contain a total result". Measured through this exact INSERT: 5 rows at
+    `page_size=2` land 5 and report 1.
+
+    That was a comment until now, and a comment only warns whoever reads it. It is
+    a check because of what the number feeds: `rows_skipped` is `rows_read -
+    inserted`, so an undercount never surfaces as an error — it surfaces as a run
+    that looks pleasantly like a no-op, on the very count the idempotency claim
+    rests on. `>=` and not `==`, because a page larger than the batch is still one
+    statement: the invariant is "one page", not "equal numbers".
+
+    The alternative the review offered was `RETURNING 1` with `fetch=True`, and it
+    is genuinely available here. P1 rejected RETURNING in the `DO UPDATE` form,
+    whose result set mixes inserted rows with conflicting ones — measured on a
+    3-row redelivery carrying 1 new row and 1 correction, `DO UPDATE ... RETURNING`
+    hands back 2 rows where `DO NOTHING ... RETURNING` hands back 1, the one
+    actually written. That objection does not transfer. Nor does cost: 7 paired
+    runs of the full 10,280-row load median 0.289s with RETURNING against 0.319s
+    with rowcount, so RETURNING is if anything the faster of the two and the
+    throughput argument decides nothing.
+
+    What decides it is where the guarantee would live. Under RETURNING the insert
+    count rests on psycopg2 concatenating `result.extend(cur.fetchall())` across
+    pages (`extras.py:1290-1301` in 2.9.12) — behaviour its docstring implies but
+    never states, and a release that stopped doing so would make the count wrong
+    in exactly the silent way being fixed here, with nothing left to catch it. The
+    invariant rests instead on a condition this file states, enforces and tests,
+    and holding it costs nothing. Flip the decision the day a batch genuinely
+    cannot travel as one statement — one page of 2,000 rows is already 1.2 MB of
+    SQL, measured at 1,281,417 bytes through this template — because at that point
+    paging stops being a tuning choice and `rowcount` stops being usable at all.
+
+    `agents/telemetry.py` reaches for RETURNING against this same hazard and says
+    so at its own INSERT, which is not a contradiction: it passes
+    `page_size=len(values)` too, so it holds this invariant as well and merely
+    declines to depend on it. That is the better trade for tens of telemetry rows
+    whose returned ids cost nothing. Here the number being produced is the
+    pipeline's row accounting — `rows_out` on the stage row, `rows_skipped`, the
+    bronze side of the grain gate — and for that one the preference is the count
+    Postgres reports for the statement itself, with the condition that makes it
+    the batch's count enforced here rather than inherited from a client library.
+    """
+    if page_size < len(batch):
+        raise AssertionError(
+            f"page_size={page_size} would split this batch of {len(batch)} rows "
+            f"across several INSERTs, and cur.rowcount reports only the last of "
+            f"them: rows_inserted would be a fraction of the rows actually written, "
+            f"and rows_skipped (rows_read - inserted) would invent the difference "
+            f"as rows that were already present — a wrong count that reads as a "
+            f"quiet re-run. Keep page_size >= the batch, or move the insert to "
+            f"'RETURNING 1' with fetch=True, which counts correctly at any page "
+            f"size (see _insert_batch's docstring for why it is not the default)."
+        )
+    execute_values(cur, _INSERT, batch, template=_INSERT_TEMPLATE, page_size=page_size)
+    return cur.rowcount
+
+
 def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) -> IngestResult:
     """Load the CSV into bronze.raw_tickets. Safe to re-run.
 
@@ -377,6 +441,14 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
                 # table already held. After it, every row just inserted would join
                 # to itself and compare equal — 10,280 pointless lookups on a
                 # first load, and a subtler thing to reason about for no gain.
+                #
+                # This one's page_size is a throughput knob and nothing more: with
+                # fetch=True, execute_values concatenates the pages, so a smaller
+                # page changes how many statements are sent, not what comes back.
+                # The insert below does not have that property. Two calls, the same
+                # argument, one of them load-bearing — exactly the shape that
+                # invites someone to tune both, which is why the insert now refuses
+                # a page it cannot count rather than quietly undercounting it.
                 drifted = execute_values(
                     cur,
                     _CHANGED_PROBE,
@@ -385,14 +457,7 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
                     page_size=len(batch),
                     fetch=True,
                 )
-                execute_values(
-                    cur, _INSERT, batch, template=_INSERT_TEMPLATE, page_size=len(batch)
-                )
-                # rowcount is the inserted count only because page_size ==
-                # len(batch): execute_values sends one statement per page and
-                # rowcount reports the LAST one, so a smaller page would count a
-                # fraction of the batch and report it as the whole.
-                n = cur.rowcount
+                n = _insert_batch(cur, batch, page_size=len(batch))
             batch.clear()
             return n, [r[0] for r in drifted]
 

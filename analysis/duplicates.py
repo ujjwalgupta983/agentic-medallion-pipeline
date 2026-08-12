@@ -614,6 +614,9 @@ class PointerStructure:
     # exceeds NEAR_GAP comes from a strictly higher block of ticket numbers than
     # every claim whose gap does not. Two batches, two rules — reported because
     # "801 of 823 fit the rule" is the honest sentence, not "all of them do".
+    # The split is recomputed from silver in tests/test_profile_expectations.py:
+    # if the far batch ever empties, this caveat describes a subtlety that no
+    # longer exists and should be deleted rather than left to look careful.
     far_gap_claims: int
     near_gap_max_child: int | None
     far_gap_min_child: int | None

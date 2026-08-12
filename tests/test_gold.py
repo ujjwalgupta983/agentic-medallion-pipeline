@@ -1,8 +1,9 @@
 """Integration tests for the gold layer. These need Postgres.
 
-Gold holds no data of its own — it is three plain views — so there is nothing
-here about loading or types. What is left is everything that can go wrong when
-arithmetic is published as a business answer:
+Gold holds no data of its own — it is three plain business views over silver plus
+gold.pipeline_health over the run log — so there is nothing here about loading or
+types. What is left is everything that can go wrong when arithmetic is published
+as a business answer:
 
   - a bucket key that is NULL swallowing rows that then never appear anywhere,
   - a metric shipped without the population it was computed over,
@@ -16,9 +17,16 @@ from its declared numerator and denominator and requires the published value to
 match exactly. A column named `tickets` sitting next to a rate it does not
 actually divide by would satisfy a column-existence check and mislead every
 reader; only the arithmetic proves the pairing is real.
+
+gold.pipeline_health has its own section at the foot of this file. It is NOT a
+business view — its population is runs, not tickets — and the single most
+important thing tested about it is that `verify()` still passes with it present,
+i.e. that it was not added to GOLD_VIEWS.
 """
 
 from __future__ import annotations
+
+import contextlib
 
 import pytest
 
@@ -69,6 +77,38 @@ def _ints(conn, sql, params=None):
     return [int(v) for v in fetch(conn, sql, params)[0]]
 
 
+@contextlib.contextmanager
+def synthetic_runs(conn, name):
+    """Let a test write rows into public.pipeline_runs and throw them away again.
+
+    The health view reads a table the whole suite is appending to, so the only
+    honest way to test "what happens when a run failed" is to put a failed run in
+    front of it and then take it back out. Same savepoint-and-discard shape the
+    liveness test above uses.
+    """
+    with conn.cursor() as cur:
+        cur.execute(f"SAVEPOINT {name}")
+    try:
+        yield
+    finally:
+        with conn.cursor() as cur:
+            cur.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        conn.rollback()
+
+
+def record_run(conn, stage, status="ok", rows_in=None, rows_out=None, seconds=1.0):
+    """Insert one pipeline_runs row and return its id. Rolled back by the caller."""
+    finished = None if status == "running" else f"now() + interval '{seconds} seconds'"
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO public.pipeline_runs (stage, status, rows_in, rows_out, "
+            f"started_at, finished_at) VALUES (%s, %s, %s, %s, now(), {finished or 'NULL'}) "
+            "RETURNING run_id",
+            (stage, status, rows_in, rows_out),
+        )
+        return cur.fetchone()[0]
+
+
 def columns_of(conn, view):
     return {
         r[0]
@@ -106,7 +146,12 @@ def test_the_views_are_plain_views_not_materialized(conn, built):
             "SELECT relname, relkind FROM pg_class WHERE relnamespace = 'gold'::regnamespace",
         )
     )
-    assert set(kinds) == set(gold.GOLD_VIEWS)
+    # The gold SCHEMA holds one more relation than GOLD_VIEWS names, and that gap
+    # is deliberate rather than an oversight — see the pipeline_health section at
+    # the foot of this file. Asserting the union pins both facts at once: nothing
+    # unexpected has appeared in the schema, and the health view has not quietly
+    # been promoted into the business register.
+    assert set(kinds) == set(gold.GOLD_VIEWS) | set(gold.HEALTH_VIEWS)
     assert set(kinds.values()) == {"v"}
 
 
@@ -568,3 +613,317 @@ def test_the_gold_run_was_logged(conn, built):
     assert status == "ok"
     assert rows_in == BUSINESS_ROWS
     assert rows_out == sum(built.view_rows.values())
+
+
+# --------------------------------------------------------------------------- #
+# gold.pipeline_health — the run log as a dashboard
+# --------------------------------------------------------------------------- #
+
+# The coverage analogue for a view whose population is runs rather than tickets:
+# a duration percentile's denominator is how many runs it was computed over, and
+# a failure rate's is how many runs were in the window at all. Both must be on
+# the row, ahead of the numbers that divide by them.
+HEALTH_DENOMINATORS = {
+    "window_runs",  # the declared window, so "recently" has a definition
+    "runs_in_window",  # denominator for failure_rate
+    "runs_measured",  # denominator for p50 / p90 / max
+    "measured_coverage_pct",  # the gap between the two, made a number
+}
+
+
+def test_the_health_view_is_not_a_business_view_and_verify_still_passes(conn, built):
+    """THE TRAP THIS VIEW EXISTS TO WALK INTO, pinned so the next person cannot.
+
+    `GOLD_VIEWS` drives `gold.verify`, which asserts each named view accounts for
+    exactly the non-test silver population. pipeline_health has no such
+    denominator — its population is runs — so adding it there would demand a
+    ticket count from a table of run durations and fail every build. This test
+    fails the moment somebody does it, and says why in its own name.
+    """
+    assert "pipeline_health" not in gold.GOLD_VIEWS
+    assert gold.HEALTH_VIEWS == ("pipeline_health",)
+
+    # The view really is there...
+    assert scalar(conn, "SELECT count(*) FROM gold.pipeline_health") > 0
+    # ...and verify() is untroubled by it, which is the whole assertion.
+    view_rows, covered = gold.verify(conn)
+    assert set(view_rows) == set(gold.GOLD_VIEWS)
+    assert set(covered.values()) == {BUSINESS_ROWS}
+
+    # The guard in view_row_count refuses it by name, so no generic loop can
+    # wander into it by accident either.
+    with pytest.raises(KeyError, match="pipeline_health"):
+        gold.view_row_count(conn, "pipeline_health")
+
+
+def test_pipeline_health_returns_one_row_per_stage_the_run_log_knows_about(conn, built):
+    """A row per stage, derived from the table rather than from a hardcoded list.
+
+    Compared against `SELECT DISTINCT stage` and NOT against run.STAGES on
+    purpose: the stage list grows, and a health view that had to be edited to
+    notice a new stage would be silently blind on exactly the run where a new
+    stage first appeared.
+    """
+    stages_in_log = {r[0] for r in fetch(conn, "SELECT DISTINCT stage FROM public.pipeline_runs")}
+    stages_in_view = {r[0] for r in fetch(conn, "SELECT stage FROM gold.pipeline_health")}
+    assert stages_in_view == stages_in_log
+    assert {"bronze", "silver", "gold"} <= stages_in_view
+    # One row per stage, not one per run.
+    assert scalar(conn, "SELECT count(*) FROM gold.pipeline_health") == len(stages_in_log)
+
+
+def test_a_stage_nobody_has_named_appears_on_its_own(conn, built):
+    """The fourth-stage case, made concrete. Nothing in the view names a stage,
+    so a stage that first writes to pipeline_runs tomorrow shows up tomorrow,
+    with no DDL and no edit to this file."""
+    with synthetic_runs(conn, "new_stage"):
+        record_run(conn, "a_stage_that_did_not_exist", rows_in=7, rows_out=7)
+        row = fetch(
+            conn,
+            "SELECT runs_in_window, last_rows_out, rows_out_delta, previous_ok_rows_out "
+            "FROM gold.pipeline_health WHERE stage = 'a_stage_that_did_not_exist'",
+        )
+    assert len(row) == 1
+    runs, rows_out, delta, previous = row[0]
+    assert (runs, rows_out) == (1, 7)
+    # NULL, not 0. A first run has not "changed by zero rows" — there is nothing
+    # for it to have changed from, and a 0 here would read as a stable pipeline
+    # on a database where nothing has ever run twice.
+    assert delta is None
+    assert previous is None
+
+
+def test_the_health_view_carries_the_run_counts_its_numbers_were_computed_over(conn, built):
+    """THE HOUSE RULE, translated for a view whose population is runs.
+
+    A p90 over three runs is not a p90, and this view has to say so on the row
+    rather than in a README. runs_measured is the percentile denominator,
+    runs_in_window is the failure rate's, and measured_coverage_pct is the gap
+    between them so nobody has to subtract.
+    """
+    assert HEALTH_DENOMINATORS <= columns_of(conn, "pipeline_health")
+
+    bad = scalar(
+        conn,
+        "SELECT count(*) FROM gold.pipeline_health "
+        "WHERE runs_measured > runs_in_window "
+        "   OR runs_in_window > window_runs "
+        "   OR measured_coverage_pct <> round(100.0 * runs_measured / runs_in_window, 1)",
+    )
+    assert bad == 0
+
+    # No stage may publish a duration without saying how many runs produced it.
+    assert scalar(
+        conn,
+        "SELECT count(*) FROM gold.pipeline_health "
+        "WHERE p90_duration_seconds IS NOT NULL AND runs_measured = 0",
+    ) == 0
+
+    # And the caveat travels with the row, as it does in sla_performance.
+    assert scalar(
+        conn, "SELECT count(*) FROM gold.pipeline_health WHERE coalesce(reliability, '') = ''"
+    ) == 0
+    assert scalar(
+        conn,
+        "SELECT count(*) FROM gold.pipeline_health "
+        "WHERE runs_measured BETWEEN 1 AND 11 AND reliability NOT LIKE 'p90 over%%'",
+    ) == 0
+
+
+def test_the_failure_rate_divides_by_the_runs_in_the_window(conn, built):
+    """Checked arithmetically, like every other rate in this file: a denominator
+    column that sits next to a rate it does not actually divide by satisfies a
+    column check and misleads every reader."""
+    mismatched = scalar(
+        conn,
+        "SELECT count(*) FROM gold.pipeline_health WHERE runs_in_window > 0 "
+        "AND failure_rate <> round(failures_in_window::numeric / runs_in_window, 4)",
+    )
+    assert mismatched == 0
+
+
+def test_pipeline_health_survives_a_failed_run_and_reports_it(conn, built):
+    """A health view whose first job is to say "the last attempt failed" must not
+    itself break when one has.
+
+    Three things are asserted together because each alone would pass while the
+    view was wrong: the row still exists, last_status shows the failure rather
+    than skipping back to the last good run, and rows_out_delta is still computed
+    between the last two SUCCESSFUL runs — a delta taken against the failure
+    would read as "rows_out fell to NULL", which is a fact about the failure and
+    not about the data.
+    """
+    window, before_runs, before_failures, before_delta = fetch(
+        conn,
+        "SELECT window_runs, runs_in_window, failures_in_window, rows_out_delta "
+        "FROM gold.pipeline_health WHERE stage = 'silver'",
+    )[0]
+
+    with synthetic_runs(conn, "failed_run"):
+        record_run(conn, "silver", status="failed")
+        row = fetch(
+            conn,
+            "SELECT last_status, last_rows_out, runs_in_window, failures_in_window, "
+            "       failure_rate, rows_out_delta, runs_measured, in_flight_in_window "
+            "FROM gold.pipeline_health WHERE stage = 'silver'",
+        )
+        every_stage = scalar(conn, "SELECT count(*) FROM gold.pipeline_health")
+
+    assert len(row) == 1
+    status, rows_out, runs, failures, rate, delta, measured, in_flight = row[0]
+    assert every_stage >= 3, "the view must still return a row for every stage"
+    assert status == "failed"
+    assert rows_out is None  # a failed run wrote no rows and does not pretend to
+    assert failures == before_failures + 1
+    assert float(rate) > 0
+    # min(), because the window is a window: once `window_runs` runs have been
+    # recorded, a new one evicts the oldest rather than widening the denominator.
+    # That is the property that keeps failure_rate a rate about "recently".
+    assert runs == min(before_runs + 1, window)
+    # The delta still describes the data, not the failure.
+    assert delta == before_delta
+    # The failed run is in the failure rate's denominator and out of the
+    # percentiles': "how long does this stage take" is about runs that did work.
+    assert measured == runs - failures - in_flight
+
+
+def test_an_in_flight_run_is_counted_but_not_measured(conn, built):
+    """The other half of the two denominators, and the direction they must round.
+
+    A running row has no duration yet. It counts toward runs_in_window — leaving
+    it out would quietly make the failure rate look better than it is, which is
+    the one direction a health metric must never round — and it stays out of
+    runs_measured, because a duration that grows every time you SELECT is not an
+    observation.
+    """
+    window, before_runs, before_measured = fetch(
+        conn,
+        "SELECT window_runs, runs_in_window, runs_measured "
+        "FROM gold.pipeline_health WHERE stage = 'gold'",
+    )[0]
+
+    with synthetic_runs(conn, "in_flight"):
+        record_run(conn, "gold", status="running")
+        row = fetch(
+            conn,
+            "SELECT runs_in_window, runs_measured, in_flight_in_window, last_status, "
+            "       last_duration_seconds, measured_coverage_pct "
+            "FROM gold.pipeline_health WHERE stage = 'gold'",
+        )[0]
+
+    runs, measured, in_flight, status, duration, coverage_pct = row
+    assert runs == min(before_runs + 1, window)
+    # The in-flight run displaced a measured one if the window was already full,
+    # so this is <=, never >: what matters is that the running row itself was
+    # never counted as measured.
+    assert measured <= before_measured
+    assert in_flight == 1
+    assert status == "running"
+    assert duration is None
+    assert float(coverage_pct) < 100.0
+
+
+def test_the_rows_out_delta_moves_when_a_successful_run_writes_a_different_count(conn, built):
+    """The column the review asked for, proved to be a delta and not a constant."""
+    with synthetic_runs(conn, "delta"):
+        record_run(conn, "silver", rows_in=ALL_SILVER_ROWS, rows_out=ALL_SILVER_ROWS)
+        record_run(conn, "silver", rows_in=ALL_SILVER_ROWS, rows_out=ALL_SILVER_ROWS - 40)
+        delta, previous, last = fetch(
+            conn,
+            "SELECT rows_out_delta, previous_ok_rows_out, last_rows_out "
+            "FROM gold.pipeline_health WHERE stage = 'silver'",
+        )[0]
+
+    assert (previous, last) == (ALL_SILVER_ROWS, ALL_SILVER_ROWS - 40)
+    assert delta == -40
+
+
+def test_the_health_view_reads_the_run_log_and_never_the_tickets(conn, built):
+    """Why it is allowed to live in `gold` at all.
+
+    sql/schema.sql keeps run telemetry in `public` "so nobody accidentally joins
+    run telemetry into a business query". The boundary that protects is the JOIN —
+    a query mixing ticket counts with run durations produces a number meaning
+    neither. This view depends on pipeline_runs and on nothing else, which is what
+    makes it safe to hand an analyst alongside the business views.
+    """
+    dependencies = {
+        r[0]
+        for r in fetch(
+            conn,
+            """
+            SELECT DISTINCT source.relname
+            FROM pg_depend d
+            JOIN pg_rewrite rw ON rw.oid = d.objid
+            JOIN pg_class v    ON v.oid = rw.ev_class
+            JOIN pg_class source ON source.oid = d.refobjid
+            WHERE v.relname = 'pipeline_health'
+              AND v.relnamespace = 'gold'::regnamespace
+              AND d.classid = 'pg_rewrite'::regclass
+              AND source.oid <> v.oid
+            """,
+        )
+    }
+    assert dependencies == {"pipeline_runs"}
+
+
+def test_the_health_view_surfaces_silvers_drift_verdict(conn, built):
+    """The tie between the two halves of this feature: silver writes its
+    flag-drift verdict into pipeline_runs.detail precisely so that it survives
+    the log stream, and last_detail is where somebody reads it back."""
+    assert "last_detail" in columns_of(conn, "pipeline_health")
+
+    # last_detail is the LAST run's detail, whatever happened to it — which on a
+    # database where a failure test ran most recently is the failure message, and
+    # that is the correct answer rather than a broken one.
+    assert scalar(
+        conn, "SELECT last_detail FROM gold.pipeline_health WHERE stage = 'silver'"
+    ) == scalar(
+        conn,
+        "SELECT detail FROM public.pipeline_runs WHERE stage='silver' "
+        "ORDER BY run_id DESC LIMIT 1",
+    )
+
+    # And the verdict really is in the run log, on the last load that landed.
+    loaded_detail = scalar(
+        conn,
+        "SELECT detail FROM public.pipeline_runs WHERE stage='silver' AND status='ok' "
+        "ORDER BY run_id DESC LIMIT 1",
+    )
+    assert "drift=" in loaded_detail or "DRIFT=" in loaded_detail
+
+
+def test_the_health_view_renders_as_a_table_and_shows_absent_numbers_as_gaps(conn, built):
+    """A view nobody has a command for is still a table somebody might query.
+
+    The gap matters more than the layout: rows_out_delta is NULL on a stage's
+    first run, and printing 0 there would read as "the pipeline is stable" rather
+    than "there is nothing to compare against yet" — the one thing this whole
+    feature is careful about, carried all the way to the terminal.
+    """
+    text = gold.render_health(conn)
+    assert "PIPELINE HEALTH" in text
+    for stage in ("bronze", "silver", "gold"):
+        assert stage in text
+
+    # The stage name must be one NOTHING ELSE IN THE SUITE EVER WRITES, and that is
+    # a real constraint rather than tidiness. `record_run` below is rolled back with
+    # the savepoint, but `db.run_stage` COMMITS — that is the behaviour it exists to
+    # provide — so any test using it leaves permanent rows in public.pipeline_runs.
+    # tests/test_bronze.py runs two such stages under the name 'probe', and they
+    # accumulate across every suite run on a persistent database. This assertion
+    # was written against 'probe' and passed only while test_gold.py was run on its
+    # own: under the full suite the window had silently filled with a dozen
+    # committed neighbours and `runs` read 20 — the window cap — instead of 1.
+    # Also <= 11 characters, so it still fits the renderer's 12-wide stage column
+    # and leaves a space before `last`. The real stages are all shorter than that
+    # (`column_tags`, the longest, is exactly 11), so this is a constraint on the
+    # test's choice of name and not a defect in the renderer.
+    stage = "healthprobe"
+    with synthetic_runs(conn, "render"):
+        record_run(conn, stage, rows_in=1, rows_out=1)
+        fresh = gold.render_health(conn)
+
+    line = next(row for row in fresh.splitlines() if row.startswith(f"  {stage}"))
+    # stage, last, runs, fail, rate, rows out, delta, p50, p90
+    assert line.split() == [stage, "ok", "1", "0", "0.0000", "1", "-", "1.00", "1.00"]

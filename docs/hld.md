@@ -10,9 +10,10 @@ flowchart LR
   subgraph pipe["THE PIPELINE — make run · no API key · no network"]
     direction LR
     B["BRONZE<br/>what arrived<br/><br/>JSONB, keyed by name<br/>nothing cast or trimmed"]
+    T["COLUMN_TAGS<br/>what it looks like<br/><br/>type, PII hint, sensitivity<br/>derived from value shapes"]
     S["SILVER<br/>what it means<br/><br/>22 typed columns<br/>bad field blanked and flagged"]
-    G["GOLD<br/>what is asked<br/><br/>3 views, each with<br/>its own denominator"]
-    B --> S --> G
+    G["GOLD<br/>what is asked<br/><br/>3 business views, each with<br/>its own denominator"]
+    B --> T --> S --> G
   end
 
   subgraph off["THE AGENTS — make agents · run once, by a human"]
@@ -26,16 +27,24 @@ flowchart LR
     SEED --> EVAL
   end
 
-  RUNS[("public.pipeline_runs<br/>one row per stage per run")]
+  RUNS[("public.pipeline_runs<br/>one row per stage per run<br/>+ per-run flag counts")]
+  HEALTH["gold.pipeline_health<br/>the run log as a dashboard"]
   Q["a question you can<br/>actually answer"]
 
   CSV --> B
   B -.->|"distinct values and a 5KB profile<br/>never the rows"| off
   SEED -.->|"read as a file at runtime"| S
   B -.->|"run_id"| RUNS
-  S -.->|"run_id"| RUNS
+  T -.->|"run_id"| RUNS
+  S -.->|"run_id + flag counts"| RUNS
+  RUNS --> HEALTH
   G --> Q
 ```
+
+One column of the source is classified by an agent, and its seed is read through a gate:
+`transform.load_category_map` withholds a model-decided mapping below `CONFIDENCE_FLOOR` unless a
+human has countersigned it. The star schema those views imply is specified in
+[`dimensional-model.md`](dimensional-model.md).
 
 Bronze and silver rows both carry the `run_id` of the run that wrote them, so lineage reads end to
 end in one direction: gold view → silver row → `run_id` → `pipeline_runs` → bronze row →

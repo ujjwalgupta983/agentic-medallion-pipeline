@@ -1,7 +1,14 @@
 -- GOLD — what to do about it. Idempotent: safe to apply on every run.
 --
--- Three plain views over silver. Nothing is materialised, nothing is copied, and
--- there is no refresh step anywhere in the pipeline.
+-- Three plain BUSINESS views over silver, plus gold.pipeline_health, which is a
+-- view over the run log rather than over the data and is described in its own
+-- section at the foot of this file. Nothing is materialised, nothing is copied,
+-- and there is no refresh step anywhere in the pipeline.
+--
+-- The split matters more than it looks: `GOLD_VIEWS` in src/pipeline/gold.py is
+-- the register of the three business views and drives the coverage assertion in
+-- `gold.verify`. pipeline_health is deliberately absent from it. If you are
+-- adding a view, read the header on pipeline_health before you touch that dict.
 --
 -- WHY PLAIN VIEWS AND NOT MATERIALIZED VIEWS
 --
@@ -55,7 +62,8 @@
 -- ("we cannot say") rather than a division error or a fabricated zero.
 -- ---------------------------------------------------------------------------
 --
--- SHARED POPULATION RULES, applied identically by all three views:
+-- SHARED POPULATION RULES, applied identically by all three BUSINESS views
+-- (pipeline_health reads no tickets and none of this applies to it):
 --
 --   * WHERE NOT is_test_row — 21 QA rows are excluded here and only here. Silver
 --     keeps them, fully typed; gold's exclusion is one visible line of business
@@ -78,10 +86,11 @@
 --
 --   * priority NULL -> 'UNMAPPED' (1,090 rows: 1,080 blank, 6 '???', 4 'null').
 --
--- Consequence, and it is the point: the ticket counts in every view below sum to
--- exactly 10,259 — every non-test row lands in exactly one bucket in each view.
--- tests/test_gold.py asserts that, because a bucketing rule that silently drops
--- rows is indistinguishable from one that works until you count.
+-- Consequence, and it is the point: the ticket counts in each of the three
+-- business views sum to exactly 10,259 — every non-test row lands in exactly one
+-- bucket in each view. tests/test_gold.py asserts that, because a bucketing rule
+-- that silently drops rows is indistinguishable from one that works until you
+-- count.
 
 CREATE SCHEMA IF NOT EXISTS gold;
 
@@ -96,6 +105,7 @@ CREATE SCHEMA IF NOT EXISTS gold;
 DROP VIEW IF EXISTS gold.ops_scorecard;
 DROP VIEW IF EXISTS gold.sla_performance;
 DROP VIEW IF EXISTS gold.cost_by_building;
+DROP VIEW IF EXISTS gold.pipeline_health;
 
 
 -- ===========================================================================
@@ -240,6 +250,11 @@ GROUP BY building, COALESCE(category, 'MISSING'), date_trunc('month', created_at
 -- team on earth has a 192-day median on a 24-hour target. The breach rate is
 -- measuring the source's timestamp integrity, not the team's performance.
 --
+-- The 8-of-2,056 breach rate is pinned in tests/test_gold.py; the EVIDENCE for
+-- reading it as an artefact — 4,604 hours against a 24-hour target — is pinned in
+-- tests/test_profile_expectations.py. If that distance ever closes, rewrite this
+-- caveat before somebody deletes it as alarmism.
+--
 -- HOW THAT IS HANDLED HERE, rather than by deleting the metric:
 --
 --   1. breach_rate ships beside measurable_tickets, its denominator, and beside
@@ -382,3 +397,225 @@ SELECT
 FROM silver.tickets
 WHERE NOT is_test_row
 GROUP BY building, COALESCE(category, 'MISSING');
+
+
+-- ===========================================================================
+-- gold.pipeline_health — one row per pipeline stage, over public.pipeline_runs
+--
+-- READ THIS FIRST IF YOU ARE ADDING A GOLD VIEW.
+--
+-- THIS VIEW MUST NEVER BE ADDED TO `GOLD_VIEWS` IN src/pipeline/gold.py.
+-- That dict drives `gold.verify`, which asserts that every view named in it
+-- accounts for exactly the non-test silver population (10,259 tickets today).
+-- pipeline_health has no such denominator and cannot have one — its population
+-- is RUNS, not tickets, and it never reads silver.tickets at all. Adding it to
+-- GOLD_VIEWS would make `sum(<some column>) = 10,259` the pass condition for a
+-- table of run durations, which fails on the first build and keeps failing. The
+-- rule the two facts encode: GOLD_VIEWS is the register of BUSINESS views, not
+-- the register of things in the gold schema. tests/test_gold.py pins both
+-- halves — that this view exists, and that verify() still passes with it there.
+--
+-- WHY IT LIVES IN gold AT ALL, given that sql/schema.sql puts run telemetry in
+-- `public` specifically "so nobody accidentally joins run telemetry into a
+-- business query". Two answers. `gold` is the schema an analyst is GRANTed, and
+-- a health dashboard is something an analyst should be able to read without
+-- also being handed bronze. And the boundary that comment protects is the JOIN —
+-- a query that mixes ticket counts with run durations and produces a number that
+-- means neither. This view never touches silver.tickets, so it cannot commit
+-- that error; it reads pipeline_runs and nothing else.
+--
+-- THE HOUSE RULE APPLIES HERE TOO, and it took some thought about what the
+-- honest analogue is when the population is runs rather than tickets. A duration
+-- percentile is a claim about a distribution, so its denominator is HOW MANY
+-- RUNS IT WAS COMPUTED OVER — `runs_measured` — and a failure rate's denominator
+-- is how many runs were in the window at all — `runs_in_window`. Both ship on
+-- every row, ahead of the numbers that divide by them, exactly as
+-- cost_coverage_pct does in cost_by_building. A p90 over three runs is not a p90
+-- and this view has to say so on the row rather than in a README.
+--
+-- WHAT IT DELIBERATELY DOES NOT DO: name any stage. STAGES is a tuple in
+-- src/pipeline/run.py and it grows; this view GROUPs BY whatever is in the table,
+-- so a fourth stage appears as a fourth row on the run it first writes, with no
+-- DDL and no edit here.
+-- ===========================================================================
+CREATE VIEW gold.pipeline_health AS
+WITH declared AS (
+    SELECT
+        -- THE WINDOW. Named in a CTE and published as a column rather than
+        -- inlined as a literal in three places, because a reader looking at
+        -- failure_rate has to know what "recently" means to know what the number
+        -- says.
+        --
+        -- 20 runs, and it is a count window rather than a time window on
+        -- purpose. `started_at > now() - interval '30 days'` reads more naturally
+        -- and is worse here: it makes the denominator depend on how often the
+        -- pipeline happened to run, so a quiet fortnight empties the view and the
+        -- dashboard goes blank exactly when somebody is asking why nothing has
+        -- run. A count window always has something to say. 20 is chosen against
+        -- min_runs_for_p90 below — comfortably above it, so the percentile has
+        -- room to mean something — and against the cadence: at one run a night it
+        -- is about three weeks, long enough that a regression from last Tuesday
+        -- is still visible and short enough that a fix from last month has aged
+        -- out. Flip condition: move to a time window if runs ever become frequent
+        -- and irregular enough that "the last 20" spans an unpredictable period.
+        20::int AS window_runs,
+
+        -- DERIVED, NOT CHOSEN. percentile_cont interpolates between the ordered
+        -- observations at index floor(0.9*(n-1)) and the next one up. That pair
+        -- is the two SLOWEST runs whenever 0.9*(n-1) >= n-2, i.e. whenever
+        -- n <= 11 — so for eleven runs or fewer, p90 is the maximum wearing a
+        -- percentile's name and carries no information about the tail. At n = 12,
+        -- 0.9*11 = 9.9 lands between the 10th and 11th of 12 and a third run
+        -- finally gets a say. Hence 12, and hence the `reliability` verdict
+        -- below rather than a silently misleading number.
+        12::int AS min_runs_for_p90
+),
+
+runs AS (
+    SELECT
+        r.stage,
+        r.run_id,
+        r.status,
+        r.rows_in,
+        r.rows_out,
+        r.started_at,
+        r.finished_at,
+        r.detail,
+        -- NULL while a run is still in flight, and left NULL rather than
+        -- measured against now(): a duration that grows every time you SELECT is
+        -- not an observation, and counting it would put a partial number into a
+        -- percentile of complete ones.
+        CASE
+            WHEN r.finished_at IS NOT NULL
+                THEN round(extract(epoch FROM (r.finished_at - r.started_at))::numeric, 3)
+        END AS duration_seconds,
+        -- Ordered by run_id, not by started_at. run_id is a BIGSERIAL, so it is
+        -- the only strictly increasing thing on the row; two runs that start in
+        -- the same clock tick would tie on started_at and "the last run" would
+        -- become whichever the planner returned first.
+        row_number() OVER (PARTITION BY r.stage ORDER BY r.run_id DESC) AS recency
+    FROM public.pipeline_runs r
+),
+
+windowed AS (
+    SELECT runs.* FROM runs CROSS JOIN declared WHERE runs.recency <= declared.window_runs
+),
+
+-- The two most recent SUCCESSFUL runs per stage, which is what a rows-out delta
+-- has to be computed between. Comparing the last two runs regardless of status
+-- would make every delta after a failure read as "rows_out fell to NULL", which
+-- is a fact about the failure and not about the data.
+successes AS (
+    SELECT
+        stage,
+        run_id,
+        rows_out,
+        row_number() OVER (PARTITION BY stage ORDER BY run_id DESC) AS ok_recency
+    FROM public.pipeline_runs
+    WHERE status = 'ok'
+),
+
+rows_out_change AS (
+    SELECT
+        latest.stage,
+        latest.run_id                       AS last_ok_run_id,
+        latest.rows_out                     AS last_ok_rows_out,
+        earlier.rows_out                    AS previous_ok_rows_out,
+        latest.rows_out - earlier.rows_out  AS rows_out_delta
+    FROM successes latest
+    LEFT JOIN successes earlier
+           ON earlier.stage = latest.stage AND earlier.ok_recency = 2
+    WHERE latest.ok_recency = 1
+),
+
+agg AS (
+    SELECT
+        stage,
+        -- THE FAILURE RATE'S DENOMINATOR: every run in the window whatever its
+        -- status, including one still running. Excluding in-flight or unfinished
+        -- runs would quietly make the failure rate look better than it is, which
+        -- is the one direction a health metric must never round.
+        count(*)                                          AS runs_in_window,
+        -- THE PERCENTILES' DENOMINATOR: completed, SUCCESSFUL runs only. A run
+        -- that failed after 0.3s is a real duration and a useless one — it would
+        -- drag p50 down and make the stage look faster than it has ever been.
+        -- "How long does this stage take" is a question about the runs that did
+        -- the work.
+        count(*) FILTER (
+            WHERE status = 'ok' AND duration_seconds IS NOT NULL
+        )                                                 AS runs_measured,
+        count(*) FILTER (WHERE status = 'failed')         AS failures_in_window,
+        count(*) FILTER (WHERE status = 'running')        AS in_flight_in_window,
+        round(percentile_cont(0.5) WITHIN GROUP (
+            ORDER BY duration_seconds
+        ) FILTER (WHERE status = 'ok')::numeric, 3)       AS p50_duration_seconds,
+        round(percentile_cont(0.9) WITHIN GROUP (
+            ORDER BY duration_seconds
+        ) FILTER (WHERE status = 'ok')::numeric, 3)       AS p90_duration_seconds,
+        max(duration_seconds) FILTER (WHERE status = 'ok') AS max_duration_seconds
+    FROM windowed
+    GROUP BY stage
+)
+
+SELECT
+    a.stage,
+
+    -- ---- the denominators, first, per the house rule --------------------- --
+    (SELECT window_runs FROM declared)      AS window_runs,
+    a.runs_in_window,
+    a.runs_measured,
+    -- The gap between the two, made a number so nobody has to subtract. 100%
+    -- means every run in the window finished and succeeded.
+    round(100.0 * a.runs_measured / NULLIF(a.runs_in_window, 0), 1)
+                                            AS measured_coverage_pct,
+
+    -- ---- the last run, whatever happened to it --------------------------- --
+    -- Deliberately the last run and not the last SUCCESSFUL run: the first thing
+    -- a health view has to be able to say is "the most recent attempt failed".
+    l.run_id                                AS last_run_id,
+    l.status                                AS last_status,
+    l.started_at                            AS last_started_at,
+    l.finished_at                           AS last_finished_at,
+    l.duration_seconds                      AS last_duration_seconds,
+    l.rows_in                               AS last_rows_in,
+    l.rows_out                              AS last_rows_out,
+    -- Carries silver's flag-drift verdict (see FLAG_DRIFT_THRESHOLD in
+    -- src/pipeline/silver.py), which is the whole reason the warning is written
+    -- to pipeline_runs.detail instead of only to the log.
+    l.detail                                AS last_detail,
+
+    -- ---- rows out, run over run ------------------------------------------ --
+    d.previous_ok_rows_out,
+    -- NULL when there is no earlier successful run, never 0. A first run has not
+    -- "changed by zero rows"; there is nothing to have changed from, and a 0
+    -- here would read as a stable pipeline on a database where nothing has ever
+    -- run twice.
+    d.rows_out_delta,
+
+    -- ---- failures, over the window --------------------------------------- --
+    a.failures_in_window,
+    a.in_flight_in_window,
+    round(a.failures_in_window::numeric / NULLIF(a.runs_in_window, 0), 4)
+                                            AS failure_rate,
+
+    -- ---- duration distribution, over runs_measured ----------------------- --
+    a.p50_duration_seconds,
+    a.p90_duration_seconds,
+    a.max_duration_seconds,
+
+    -- The caveat, computed per row and travelling with the data — the same
+    -- device gold.sla_performance uses, for the same reason: a warning that
+    -- lives in a README gets separated from the number the first time somebody
+    -- exports a CSV.
+    CASE
+        WHEN a.runs_measured = 0
+            THEN 'no completed successful run in the window — every duration '
+                 'column is NULL, not zero'
+        WHEN a.runs_measured < (SELECT min_runs_for_p90 FROM declared)
+            THEN 'p90 over ' || a.runs_measured || ' runs interpolates between the two '
+                 'slowest of them: read it as the maximum, not as a tail estimate'
+        ELSE 'durations computed over ' || a.runs_measured || ' successful runs'
+    END                                     AS reliability
+FROM agg a
+JOIN runs l ON l.stage = a.stage AND l.recency = 1
+LEFT JOIN rows_out_change d ON d.stage = a.stage;

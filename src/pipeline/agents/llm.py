@@ -51,7 +51,10 @@ DEFAULT_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemma-4-26b-a4b-it:fr
 # rules x 5 prose fields, measured at 1348 completion tokens in
 # agent_output/dq_rules.json; the classification agent's 70 labels cost 770. 4096
 # is 3x the larger of the two — headroom for a wordier model, still low enough
-# that a runaway reply stops rather than bills.
+# that a runaway reply stops rather than bills. Both token counts are read back
+# out of those artefacts and the 3x is recomputed in
+# tests/test_profile_expectations.py, so a prompt that grows past the headroom
+# fails here instead of as a truncated-JSON error naming the wrong cause.
 DEFAULT_MAX_TOKENS = 4096
 
 
