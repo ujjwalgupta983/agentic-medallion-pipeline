@@ -31,14 +31,15 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 | Command | What it does |
 |---|---|
 | `make run` | the pipeline: bronze → silver → gold |
-| `make test` | 526 unit tests — **no database needed** |
-| `make test-all` | 767 tests including integration |
+| `make test` | 535 unit tests — **no database needed** |
+| `make test-all` | 786 tests including integration |
 | `make coverage` | statement coverage — **95%** over 2,979 statements |
 | `make lint` | `ruff check` + `mypy`, including complexity and length limits |
 | `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
 | `make tags` | metadata auto-tagging — **opt-in**, see [good to have #2](#4-the-good-to-have-list--what-was-built) |
 | `make health` | the run log as a dashboard |
 | `make agent-cost` | what the agents have cost, from committed artefacts |
+| `make triage-dry` | the drift report and every diagnostic tool's answer — no key, no network |
 | `make agents-dry` / `make quality-dry` | each agent's deterministic half — no key, no network |
 | `uv run python -m analysis.duplicates` | the duplicate-claims investigation |
 
@@ -79,7 +80,7 @@ redelivery with a *changed* value is counted and named rather than silently drop
 
 **Silver — what it means.** 22 typed columns and exactly the same 10,280 rows, asserted every run.
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — which is what makes 526 of the tests run without Postgres.
+database** — which is what makes 535 of the tests run without Postgres.
 
 **Gold — what the business asks.** Three plain views. No metric ships without its coverage on the
 same row, and `gold.verify()` re-derives each view's denominator at build time, because a row
@@ -164,6 +165,47 @@ finding in the table, while writing a rule about the *9* rows of `-1`.
 **The structural limit, which prompting cannot fix:** a per-column profile is 13 independent marginal
 distributions with no joint information. The 46-row column swap and the 1,866 inverted timestamps are
 invisible to it *by construction*.
+
+### Agent (t) — Drift triage · **the only one that is actually agentic**
+
+**What it does.** silver's drift alarm says `cost_invalid: +25%` and stops. That is the honest limit
+of a threshold — it can tell you a share moved, not *why*. This investigates: it is given a
+catalogue of read-only diagnostic tools, **chooses** which to call, reads the answer, and either
+names a cause or reports `unexplained`.
+
+The other two agents make exactly **one** LLM call each with no ability to look anything up. They
+are single augmented calls, and "agent" was the brief's word rather than an earned one. This one has
+the three properties that distinguish an agent from a prompt:
+
+| | |
+|---|---|
+| **Tools** | four read-only queries — flag history, a column's raw values, flagged example rows, its own prior verdicts. It picks. |
+| **A loop** | observe → call a tool → read the result → decide, up to `MAX_STEPS = 4` (exactly enough to consult every tool once) |
+| **Memory** | `public.triage_verdicts` persists what it concluded before, so a recurrence is recognisable. This is the part no prompt rewrite can buy. |
+
+```
+$ make triage-dry
+  ALARM: category_unmapped: 5 -> 8 rows, 0.05% -> 0.06% of the load, +23.9% relative
+
+  raw_values(cost):
+  cost      | rows
+            | 3029
+  PENDING   | 1499      <-- a sentinel _COST_SENTINELS has never seen
+  N/A       | 556
+```
+
+**It proposes; it never corrects.** The boundary is set by a measurement already in this repo: of
+the 12 rules the data-quality agent proposed, **2 were wrong**, and one would have left `-1` live in
+a column that gets `SUM`med. A 17% harmful-proposal rate is fine for something a human reads and
+unacceptable for an automatic mutation — so the output is a patch somebody applies, and a test
+asserts the module writes to exactly one table. It also runs **outside `make run`**, because
+`pipeline.run` makes zero network calls by construction and an LLM in the nightly load turns a
+vendor outage into a warehouse outage.
+
+> **Honest verdict: unmeasured.** It works, it is tested offline against a scripted model, and it
+> found the planted `PENDING` sentinel in the demo above. What it has not done is diagnose ten real
+> drifts so its hit rate can go in this table beside *+15–20 minutes* and *−25 to −30 minutes*. Until
+> it has, treat it as built rather than proven.
 
 ### Where AI is deliberately not used
 
@@ -292,7 +334,7 @@ the evidence disappears with the rows. So silver records the claim, flags it, an
 
 ## Verification
 
-**767 tests pass at 95% statement coverage.** `make test` runs 526 of them with no database in ~10
+**786 tests pass at 95% statement coverage.** `make test` runs 535 of them with no database in ~10
 seconds. `make lint` gates complexity and statement count, not just style — 212 functions, median 12
 lines. CI runs three jobs on every push, asserts idempotency by running the pipeline twice, and
 recomputes the coverage number below so it cannot go stale.
