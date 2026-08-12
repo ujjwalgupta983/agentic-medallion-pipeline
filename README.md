@@ -250,12 +250,35 @@ asserts the module writes to exactly one table. It also runs **outside `make run
 `pipeline.run` makes zero network calls by construction and an LLM in the nightly load turns a
 vendor outage into a warehouse outage.
 
-> **Honest verdict: built, not yet measured.** It works, it is tested offline against a scripted
-> model, and it found the planted `PENDING` sentinel in the demo above. What it has not done is
-> diagnose ten *real* drifts, so there is no hit rate to put beside the other two agents'
-> *+15–20 minutes* and *−25 to −30 minutes*. The honest reading is that the mechanism is sound and
-> its usefulness is still a claim — the same standard the other two were held to, applied to the
-> newest one.
+> **Honest verdict: 1 real drift, wrong on the first attempt, and the failure was mine.** Asked to
+> explain a `category_unmapped` spike caused by two new labels, it answered:
+>
+> > *"inconsistent and non-standard priority values (e.g. `lo`, `ed`, `Normal`, `critical` vs
+> > `CRITICAL`)"* — outcome **`explained`**, with a proposed patch normalising the priority column.
+>
+> Confidently wrong, and it took the `explained` branch rather than the `unexplained` escape hatch
+> that exists for exactly this. But the model reasoned *soundly* over what it was given: three
+> separate defects meant no tool could surface the cause. `flagged_examples` projected `cost`,
+> `sla_hours`, `priority`, `building` and the note — every column **except** `category`; it sampled
+> `LIMIT 20` with no `ORDER BY`, returning rows that pre-dated the drift; and `raw_values` ranks by
+> frequency across all of bronze, so a newly-arrived rare value — the usual cause of a drift — is the
+> one thing certain to fall below the cap. Shown every column but the one on trial, it explained the
+> variation it *could* see.
+>
+> Fixed by making the evidence answer the question: `flagged_examples` now groups the flag's **own**
+> column among **flagged** rows by count, which inverts the ranking correctly because the flag is the
+> filter. Same model, same prompt, same loop, re-run:
+>
+> > *"an influx of `Drone Inspection` and `EV Charger` values not accounted for in the mapping"* —
+> > evidence `Drone Inspection (60 rows)`, `EV Charger (50 rows)`; patch: add both to the map. Correct.
+>
+> So: **0 of 1, then 1 of 1 after the tool was fixed** — too small to quote a hit rate beside the
+> other two agents' *+15–20 minutes* and *−25 to −30 minutes*. The transferable finding is the one I
+> did not expect: **an escape hatch is not a safety net when the evidence is inadequate.** A model
+> given the wrong columns does not answer "unexplained" — it explains something else, fluently. The
+> reviewable artefact is what caught it: the verdict names the tool it used and quotes the evidence
+> it rests on, so a wrong answer is auditable in one read. Four tests now pin it — every flag must
+> name the column it is about, and an unmapped flag must say so instead of showing a blind projection.
 
 ### Where AI is deliberately not used
 

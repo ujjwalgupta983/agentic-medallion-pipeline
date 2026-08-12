@@ -202,18 +202,74 @@ def _raw_values(conn: Connection, column: str) -> str:
         return _rows_to_text(cur.fetchall(), f"{column} | rows")
 
 
+# WHICH COLUMN EACH FLAG IS ABOUT. The tool below leads with it, and this map exists
+# because the first live run of this agent failed exactly here. Asked to explain
+# category_unmapped, `flagged_examples` returned cost, sla_hours, priority, building
+# and the note -- every column except `category`. The model reasoned correctly over
+# the evidence it was handed and confidently blamed priority casing, then proposed a
+# patch normalising the priority column. The diagnosis was wrong and the tool was
+# wronger: a fixed projection cannot answer a question about a column it omits.
+#
+# Every member of transform.FLAG_VOCABULARY must appear here, asserted by
+# test_every_flag_names_the_column_it_is_about -- a new flag falling back to a blind
+# projection is the same bug wearing a different name.
+_FLAG_COLUMN: dict[str, str] = {
+    "category_unmapped": "category",
+    "category_swap_repaired": "category",
+    "cost_invalid": "cost",
+    "sla_invalid": "sla_hours",
+    "priority_unmapped": "priority",
+    "building_unknown": "building",
+    "created_at_unparsed": "created_at",
+    "resolved_at_unparsed": "resolved_at",
+    "ambiguous_date": "created_at",
+    "negative_duration": "created_at",
+    "unverified_dup_claim": "resolution_notes",
+    "resolution_note_unrecognised": "resolution_notes",
+}
+
+
 def _flagged_examples(conn: Connection, flag: str) -> str:
+    """The distinct values of the flag's own column, among flagged rows, by count.
+
+    Two things make this the decisive tool rather than a sample, and both were
+    learned from the same failing run:
+
+    GROUPED, not sampled. The old version was `LIMIT 20` with no ORDER BY over the
+    whole table, so it returned twenty arbitrary rows -- in practice the oldest,
+    which pre-dated the drift entirely. The values that CAUSED the alarm need not
+    appear in an arbitrary sample of the rows carrying it.
+
+    FILTERED BY THE FLAG, which inverts the ranking the right way. `raw_values`
+    ranks by frequency across all of bronze, so a newly-arrived rare value -- the
+    usual cause of a drift -- is the one thing certain to fall below the cap. Here
+    the flag is the filter, so the offending values are the TOP rows, not the
+    missing ones.
+
+    The subject column comes from _FLAG_COLUMN and is re-checked against
+    SOURCE_COLUMNS, so nothing model-supplied reaches an identifier position.
+    """
+    from pipeline.config import SOURCE_COLUMNS
+
+    subject = _FLAG_COLUMN.get(flag)
+    if subject is None or subject not in SOURCE_COLUMNS:
+        return (
+            f"'{flag}' has no column mapping, so there is no subject to show. "
+            f"Use raw_values on a column you suspect instead."
+        )
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT s.source_row, b.cost, b.sla_hours, b.priority, b.building,"
-            "       left(coalesce(b.resolution_notes, ''), 40)"
+            f"SELECT coalesce(nullif(btrim(b.{subject}::text), ''), '(blank)'),"  # noqa: S608
+            "        count(*), min(s.source_row)"
             "  FROM silver.tickets s"
             "  JOIN bronze.tickets b USING (source_file, source_row)"
-            " WHERE s.quality_flags LIKE %s LIMIT %s",
+            " WHERE s.quality_flags LIKE %s"
+            " GROUP BY 1 ORDER BY 2 DESC LIMIT %s",
             (f"%{flag}%", ROW_CAP),
         )
         return _rows_to_text(
-            cur.fetchall(), "source_row | cost | sla_hours | priority | building | note"
+            cur.fetchall(),
+            f"{subject} (THE COLUMN {flag} IS ABOUT) | flagged rows | example source_row",
         )
 
 
@@ -230,8 +286,13 @@ def _prior_verdicts(conn: Connection, flag: str) -> str:
 
 TOOLS: tuple[Tool, ...] = (
     Tool("flag_history", False, "this flag's share over the last runs", _flag_history),
-    Tool("raw_values", True, "top raw values of one source column in bronze", _raw_values),
-    Tool("flagged_examples", False, "source rows carrying this flag, with their raw values",
+    Tool("raw_values", True,
+         "top values of one source column across ALL of bronze -- shows what is NORMAL. "
+         "Common values dominate the cap, so a new rare value may not appear here at all",
+         _raw_values),
+    Tool("flagged_examples", False,
+         "the distinct values of THIS FLAG'S OWN column among flagged rows, by count "
+         "-- shows what is BROKEN. Start here: it names its subject column in the header",
          _flagged_examples),
     Tool("prior_verdicts", False, "what triage concluded about this flag before", _prior_verdicts),
 )
