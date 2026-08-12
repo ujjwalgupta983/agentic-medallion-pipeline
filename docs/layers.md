@@ -98,7 +98,7 @@ everything: **a bad field is blanked and named in `quality_flags`; the row survi
 an unparseable date still counts in cost totals.
 
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — that is what makes 507 of the 736 tests run without Postgres. Two of the 22 columns are
+database** — that is what makes 526 of the 767 tests run without Postgres. Two of the 22 columns are
 not its business: `transformed_at` and `run_id` are properties of the *write*, attached at the write.
 
 **Lineage reaches the row, not just the file.** `silver.tickets.run_id` is a foreign key to

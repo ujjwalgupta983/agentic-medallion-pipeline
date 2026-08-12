@@ -32,8 +32,8 @@ No API key is needed for anything you will normally do. Only `make agents`, `mak
 make lint        # ruff check, then mypy. Fail-fast: mypy does not run if ruff fails.
                  # Gates COMPLEXITY (C901) and statements (PLR0915), not just style —
                  # so a function that grows past the limit fails the build
-make test        # 507 unit tests, no database
-make test-all    # 736 tests
+make test        # 526 unit tests, no database
+make test-all    # 767 tests
 make coverage    # 95% statement coverage, if you want to check you did not drop it
 ```
 
@@ -79,16 +79,30 @@ the idempotency claim rests on. The guard raises with the remedy named.
 `make agents` cannot delete the evidence the gate depends on. A gate whose evidence a re-run deletes
 is not a gate.
 
-**9. `tests/fixtures/category_golden.csv` is deliberately frozen.**
+**9. Two test files TRUNCATE, and both restore. Do not copy one without its teardown.**
+`tests/test_hostile_inputs.py` and `tests/test_accuracy_oracle.py` land generated deliveries, so
+they wipe bronze and silver and put the canonical one back in a module fixture — which must end in
+`conn.rollback()`, because the restore's own counts are reads and leaving that transaction open
+fails every later test through `conftest.end_transaction`. Both mistakes have already been made
+here once each.
+
+**Know which kind of test you are writing.** Most of this suite is REGRESSION: it pins numbers that
+came out of the pipeline, so it catches change but would go green forever over a rule that was wrong
+from the first commit. `test_accuracy_oracle.py` is an ORACLE: the delivery is generated so the
+right answer is known independently, and expectations are arithmetic done in the test, never by
+calling `transform.py`. It found a bug no regression test could — see its docstring. If you change a
+cleaning rule, add the oracle case, not just the pinned count.
+
+**10. `tests/fixtures/category_golden.csv` is deliberately frozen.**
 It is a byte copy of an earlier state of the seed. Tests rely on it *not* tracking the live seed. Do
 not regenerate it.
 
-**10. `column_tags` is in `STAGES` but not `DEFAULT_STAGES`, on purpose.**
+**11. `column_tags` is in `STAGES` but not `DEFAULT_STAGES`, on purpose.**
 It costs ~0.5s of a ~1.3s run and nothing in `src/`, `sql/` or `analysis/` reads
 `bronze.column_tags`. Do not "fix" `make run` by putting it back; the flip condition is the first
 consumer. It must stay in `STAGES` because the summary table orders rows by `STAGES.index`.
 
-**11. `config.EXPECTED_ROWS = 10_280` pins the test suite to the canonical delivery.**
+**12. `config.EXPECTED_ROWS = 10_280` pins the test suite to the canonical delivery.**
 Loading a second file (e.g. the 50k sample) makes the suite fail until you
 `make clean && make up && make run`. That is expected, not a bug.
 

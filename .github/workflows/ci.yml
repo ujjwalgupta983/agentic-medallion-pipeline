@@ -1,7 +1,7 @@
 name: CI
 
 # Three jobs, deliberately, declared cheapest first. `lint` is ruff and mypy over
-# a tree with no services attached. `unit` is the 507 database-free tests in ~10s,
+# a tree with no services attached. `unit` is the 526 database-free tests in ~10s,
 # so a broken transform is reported before the runner has finished pulling
 # Postgres. `full` is everything, and is the only place the idempotency claim is
 # checked. All three run in parallel rather than gated on one another: the fast
@@ -26,7 +26,7 @@ concurrency:
 jobs:
   # Its own job rather than a step in `unit`, which would have been the cheaper
   # thing to write and the wrong one. As a step it has to sit either before the
-  # tests, where one import-order nit buries the verdict on all 507 of them, or
+  # tests, where one import-order nit buries the verdict on all 526 of them, or
   # after, where a single test failure buries the lint verdict — one signal lost
   # per push, whichever way round. As a job it costs a second `uv sync` against a
   # warm cache and returns both. That is the trade this file already makes
@@ -180,7 +180,7 @@ jobs:
 
           echo "idempotent: second run inserted 0, recognised $present rows already present, content_changed=0, grain gate OK"
 
-      # `make coverage` rather than `make test-all`: it runs the same 736 tests and
+      # `make coverage` rather than `make test-all`: it runs the same 767 tests and
       # additionally prints the statement-coverage table, so the 95% quoted in the
       # README is recomputed on every push instead of being a number somebody
       # measured once. Deliberately NOT gated with --cov-fail-under: a coverage

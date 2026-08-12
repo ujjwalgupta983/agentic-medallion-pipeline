@@ -767,13 +767,32 @@ def test_pipeline_health_survives_a_failed_run_and_reports_it(conn, built):
             "FROM gold.pipeline_health WHERE stage = 'silver'",
         )
         every_stage = scalar(conn, "SELECT count(*) FROM gold.pipeline_health")
+        # What the run log itself says, over the same window the view declares.
+        expected_failures = scalar(
+            conn,
+            "SELECT count(*) FILTER (WHERE status = 'failed') FROM ("
+            "  SELECT status FROM public.pipeline_runs WHERE stage = 'silver'"
+            f"  ORDER BY run_id DESC LIMIT {window}"
+            ") recent",
+        )
 
     assert len(row) == 1
     status, rows_out, runs, failures, rate, delta, measured, in_flight = row[0]
     assert every_stage >= 3, "the view must still return a row for every stage"
     assert status == "failed"
     assert rows_out is None  # a failed run wrote no rows and does not pretend to
-    assert failures == before_failures + 1
+
+    # NOT `before_failures + 1`. That held while the window had room and became
+    # flaky the moment two new test modules started running silver often enough to
+    # saturate it: at 20 runs, adding a failure EVICTS the oldest, and if that was
+    # also a failure the count is unchanged. The view was right and the assertion
+    # was wrong. Comparing against the run log directly is both robust and
+    # stronger — it checks the view agrees with its own source rather than with a
+    # guess about arithmetic.
+    assert failures == expected_failures, (
+        f"the view counts {failures} failures in the window; the run log has "
+        f"{expected_failures} among the last {window} silver runs"
+    )
     assert float(rate) > 0
     # min(), because the window is a window: once `window_runs` runs have been
     # recorded, a new one evicts the oldest rather than widening the denominator.

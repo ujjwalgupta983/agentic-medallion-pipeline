@@ -60,6 +60,7 @@ FLAG_VOCABULARY: frozenset[str] = frozenset(
         "category_unmapped",  # no canonical mapping available for this raw value
         "category_swap_repaired",  # category/description were transposed at source
         "unverified_dup_claim",  # note claims a duplicate; nothing has checked it
+        "resolution_note_unrecognised",  # note matches neither resolution vocabulary
     }
 )
 
@@ -388,6 +389,29 @@ _UNRESOLVED_RE = re.compile(
     r"temporary fix|scheduled for|parts on order|could not be reproduced",
     re.IGNORECASE,
 )
+
+# THE POSITIVE HALF, and the reason it exists rather than a catch-all returning True.
+#
+# Rule 3 used to be `return not _UNRESOLVED_RE.search(note)`: anything that was not
+# a duplicate and did not match those four phrases was RESOLVED. On this file that
+# is correct — the 4,678 rows it covers collapse to 32 templates and every one of
+# them says so ('fixed', 'done', 'Completed. Took #.# hours on site.', 'Resolved by
+# X', 'Resolved. Root cause: Y'). But it was correct by DEFAULT, not by match, and
+# the default flatters: a delivery whose technicians write 'Pending vendor' or
+# 'Awaiting parts' would have had every one of those tickets counted as resolved,
+# silently inflating the headline number this pipeline exists to publish honestly.
+# Found by running the pipeline over a generated delivery with a different note
+# vocabulary and checking gold against known truth.
+#
+# Measured before changing anything: this pattern matches 4,678 of the 4,678
+# catch-all rows (100.0%) and 0 of the 3,204 unresolved ones, so the two
+# vocabularies are disjoint here and every published figure is unchanged. What
+# changes is the failure mode — an unfamiliar note is now `resolution_note_unrecognised`
+# and is_resolved NULL, which is the honest answer and a countable one.
+_RESOLVED_RE = re.compile(
+    r"\b(fixed|done|completed|resolved|replaced|repaired|cleaned|dispatched)\b",
+    re.IGNORECASE,
+)
 _DUP_TARGET_RE = re.compile(r"duplicate of ticket #(\d+)", re.IGNORECASE)
 
 
@@ -402,8 +426,16 @@ def classify_resolution(note: str | None) -> bool | None:
         return None
     if _DUPLICATE_RE.search(note):  # 823 — closed as a duplicate, NOT fixed
         return False
-    # 3,204 are explicitly still open; the remaining 4,678 read as resolved.
-    return not _UNRESOLVED_RE.search(note)
+    if _UNRESOLVED_RE.search(note):  # 3,204 — explicitly still open
+        return False
+    if _RESOLVED_RE.search(note):  # 4,678 — explicitly finished
+        return True
+    # Neither vocabulary knows this note. NULL, not True: "we cannot read this"
+    # and "it is fixed" are different facts, and only one of them belongs in a
+    # resolution rate. Flagged as resolution_note_unrecognised by transform_row,
+    # so a new source's unfamiliar templates arrive as a COUNT rather than as
+    # silent additions to the resolved column.
+    return None
 
 
 def claims_duplicate(note: str | None) -> bool:
@@ -781,6 +813,10 @@ def transform_row(raw: dict[str, str], category_map: dict[str, str]) -> dict[str
     # Flagged on the CLAIM, not on the pointer — see claims_duplicate.
     if claims_duplicate(note):
         flags.add("unverified_dup_claim")
+    # A non-blank note that neither vocabulary recognises. Blank stays unflagged:
+    # "we were not told" is not a data-quality problem, it is an open ticket.
+    if note.strip() and is_resolved is None:
+        flags.add("resolution_note_unrecognised")
 
     return {
         "source_file": raw.get("source_file"),

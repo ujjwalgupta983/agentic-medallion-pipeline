@@ -1154,7 +1154,13 @@ def test_flag_vocabulary_is_closed(silver):
         if value:
             emitted.update(value.split(tf.FLAG_SEP))
     assert emitted <= tf.FLAG_VOCABULARY
-    assert emitted == tf.FLAG_VOCABULARY  # all 11 fire on this file
+
+    # Every flag but ONE fires on this delivery, and the exception is named rather
+    # than the assertion relaxed to `<=`: a flag that quietly stops firing must
+    # still fail this test. resolution_note_unrecognised is 0 here BY DESIGN --
+    # it exists to catch a note vocabulary this file does not contain, and the
+    # drift alarm reported it as NEW(0) on the run that shipped it.
+    assert tf.FLAG_VOCABULARY - emitted == {"resolution_note_unrecognised"}
 
 
 def test_undeclared_flag_raises_immediately():
@@ -1374,3 +1380,86 @@ def test_an_unstorable_dup_target_drops_the_number_and_keeps_the_claim():
     )
     assert row["dup_claim_target"] is None
     assert "unverified_dup_claim" in row["quality_flags"]
+
+
+# --------------------------------------------------------------------------- #
+# Resolution state: matched, not defaulted
+#
+# classify_resolution's rule 3 used to be `return not _UNRESOLVED_RE.search(note)`
+# -- anything that was not a duplicate and did not match four literal phrases was
+# RESOLVED. On this file that is the right answer, because the 4,678 rows it covers
+# collapse to 32 templates and every one says so. But it was right by DEFAULT, and
+# the default flatters: found by generating a delivery whose technicians write
+# "Pending vendor" and watching every one of those tickets counted as resolved.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "note",
+    ["fixed", "done", "Completed. Took 2.5 hours on site.", "Resolved by Joe (in-house).",
+     "Resolved. Root cause: faulty wiring.", "Replaced valve.", "Dispatched technician."],
+)
+def test_a_note_that_says_the_work_is_finished_reads_as_resolved(note):
+    assert tf.classify_resolution(note) is True
+
+
+@pytest.mark.parametrize(
+    "note",
+    ["Temporary fix applied.", "Scheduled for next week.", "Parts on order.",
+     "Could not be reproduced.", "Duplicate of ticket #3098. Closing."],
+)
+def test_a_note_that_says_the_work_is_not_finished_reads_as_unresolved(note):
+    assert tf.classify_resolution(note) is False
+
+
+@pytest.mark.parametrize(
+    "note", ["Pending vendor.", "Awaiting parts.", "Still investigating", "Escalated.", "???"]
+)
+def test_a_note_neither_vocabulary_knows_is_unknown_rather_than_resolved(note):
+    """The fix. NULL, not True: "we cannot read this" and "it is fixed" are
+    different facts, and only one belongs in a resolution rate."""
+    assert tf.classify_resolution(note) is None
+
+
+def test_an_unreadable_note_is_flagged_so_a_new_source_arrives_as_a_count(tmp_path):
+    row = tf.transform_row(
+        {"resolution_notes": "Pending vendor.", "created_at": "2025-01-01 10:00:00"}, {}
+    )
+    assert row["is_resolved"] is None
+    assert "resolution_note_unrecognised" in row["quality_flags"]
+
+
+def test_a_blank_note_is_unknown_but_NOT_flagged():
+    """"We were not told" is an open ticket, not a data-quality problem. 1,575 rows."""
+    row = tf.transform_row({"resolution_notes": "", "created_at": "2025-01-01 10:00:00"}, {})
+    assert row["is_resolved"] is None
+    assert "resolution_note_unrecognised" not in row["quality_flags"]
+
+
+@pytest.mark.integration
+def test_the_two_vocabularies_are_disjoint_and_complete_on_this_delivery(conn):
+    """The measurement that made the change safe, re-checked against the file.
+
+    The positive vocabulary must cover every row the old catch-all covered (so no
+    published figure moves) and must not claim any row the negative one owns (so
+    the rule order stays meaningful). Measured when the change was made: 4,678 of
+    4,678, and 0 of 3,204.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT resolution_notes FROM bronze.tickets WHERE resolution_notes <> ''")
+        notes = [r[0] for r in cur.fetchall()]
+
+    dup = [n for n in notes if tf._DUPLICATE_RE.search(n)]
+    unresolved = [n for n in notes if n not in dup and tf._UNRESOLVED_RE.search(n)]
+    resolved = [
+        n for n in notes
+        if not tf._DUPLICATE_RE.search(n) and not tf._UNRESOLVED_RE.search(n)
+    ]
+    assert len(dup) == 823
+    assert len(unresolved) == 3_204
+    assert len(resolved) == 4_678
+
+    unrecognised = [n for n in resolved if not tf._RESOLVED_RE.search(n)]
+    assert unrecognised == [], f"{len(unrecognised)} rows would lose their resolved status"
+    clash = [n for n in unresolved if tf._RESOLVED_RE.search(n)]
+    assert clash == [], f"{len(clash)} unresolved rows also match the resolved vocabulary"
