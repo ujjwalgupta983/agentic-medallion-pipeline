@@ -31,8 +31,8 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 | Command | What it does |
 |---|---|
 | `make run` | the pipeline: bronze → silver → gold |
-| `make test` | 526 unit tests — **no database needed** |
-| `make test-all` | 767 tests including integration |
+| `make test` | 530 unit tests — **no database needed** |
+| `make test-all` | 773 tests including integration |
 | `make coverage` | statement coverage — **95%** over 2,979 statements |
 | `make lint` | `ruff check` + `mypy`, including complexity and length limits |
 | `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
@@ -79,7 +79,7 @@ redelivery with a *changed* value is counted and named rather than silently drop
 
 **Silver — what it means.** 22 typed columns and exactly the same 10,280 rows, asserted every run.
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — which is what makes 526 of the tests run without Postgres.
+database** — which is what makes 530 of the tests run without Postgres.
 
 **Gold — what the business asks.** Three plain views. No metric ships without its coverage on the
 same row, and `gold.verify()` re-derives each view's denominator at build time, because a row
@@ -125,6 +125,29 @@ kept, **1 overridden**. Applying the map drops `category_unmapped` from 10,280 r
 > in 43 seconds — but I still reviewed every row, which took nearly as long as writing them. The
 > stronger argument is drift: when three unseen labels arrive next month the agent regenerates the
 > map for a fraction of a cent, where the dict silently drops them into `Other`.
+
+**Runnable on every ingest, because it is incremental.** This pipeline takes more than one CSV —
+bronze is keyed on `(source_file, source_row)` so a second delivery lands beside the first — and each
+delivery can invent spellings the seed has never decided. `make agents` now sends the model only
+`new_labels`: the distinct values in bronze that `seeds/category_map.csv` does not already decide.
+
+```
+$ make agents-dry
+  70 distinct categories in bronze
+    already decided :  70  (in seeds/category_map.csv)
+    NEW this run    :   0  <- all the model is asked about
+```
+
+On a delivery that introduces nothing that is **zero labels, zero tokens and no network call**, and a
+no-op merge leaves the seed byte-identical — asserted, because that is what makes running it per
+ingest harmless. When something new does arrive the count is non-zero and the run costs a fraction of
+a cent. `--full` re-derives everything, which is the right thing after the deterministic rule or the
+prompt changes, since those move answers for labels already in the seed.
+
+The classification still does **not** happen inside `make run`. `pipeline.run` makes zero network
+calls by construction; the split is that detection is free and deterministic on every run, and
+classification is a keyed, human-reviewed step that only costs anything when the vocabulary actually
+grew.
 
 **The most useful thing I learned:** write the boring rule *first*, then measure how much of the
 agent's job it deletes. The deterministic half removed 39 of 70 labels before a model saw the
@@ -292,7 +315,7 @@ the evidence disappears with the rows. So silver records the claim, flags it, an
 
 ## Verification
 
-**767 tests pass at 95% statement coverage.** `make test` runs 526 of them with no database in ~10
+**773 tests pass at 95% statement coverage.** `make test` runs 530 of them with no database in ~10
 seconds. `make lint` gates complexity and statement count, not just style — 212 functions, median 12
 lines. CI runs three jobs on every push, asserts idempotency by running the pipeline twice, and
 recomputes the coverage number below so it cannot go stale.

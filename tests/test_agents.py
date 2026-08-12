@@ -693,3 +693,106 @@ def test_a_cassette_records_the_request_it_answered(tmp_path, monkeypatch):
 def test_a_mode_that_needs_a_path_will_not_be_constructed_without_one():
     with pytest.raises(ValueError, match="needs a path"):
         tapes.Cassette(tapes.REPLAY)
+
+
+# --------------------------------------------------------------------------- #
+# Incremental classification — what makes the agent runnable per delivery
+#
+# This pipeline ingests more than one CSV; bronze is keyed on
+# (source_file, source_row) precisely so a second file lands beside the first. A
+# full pass costs a re-review of every row a human already approved, which is a
+# good reason never to run it. Sending only the difference costs zero tokens on a
+# delivery that introduced nothing, which is a good reason to run it every time.
+# --------------------------------------------------------------------------- #
+
+
+def _seed(tmp_path, rows):
+    path = tmp_path / "category_map.csv"
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(cat.SEED_COLUMNS))
+        w.writeheader()
+        w.writerows(rows)
+    return path
+
+
+def test_new_labels_is_the_difference_and_is_case_insensitive(tmp_path):
+    """Keyed the way transform.load_category_map keys the map: a label differing
+    only in case is already decided and must not be paid for twice."""
+    path = _seed(tmp_path, [
+        {"raw_value": "A/C", "canonical": "HVAC", "decided_by": "model", "tickets": "1",
+         "confidence": "1.00", "reason": "r", "countersigned_by": "", "countersign_reason": ""},
+    ])
+    labels = [("A/C", 5), ("a/c", 3), ("  A/C  ", 2), ("Sprinkler", 9), ("badge", 1)]
+    assert [v for v, _ in cat.new_labels(labels, path)] == ["Sprinkler", "badge"]
+    assert cat.seeded_labels(path) == {"a/c"}
+
+
+def test_no_seed_at_all_means_every_label_is_new(tmp_path):
+    """The first delivery. Nothing is decided, so everything is on the table."""
+    missing = tmp_path / "nope.csv"
+    assert cat.seeded_labels(missing) == set()
+    assert cat.new_labels([("x", 1), ("y", 2)], missing) == [("x", 1), ("y", 2)]
+
+
+def test_a_merge_carries_untouched_rows_through_byte_for_byte(tmp_path):
+    """The seed is the audit trail. A run that looked at one new label must not
+    restate the other decisions as its own output."""
+    reviewed = {
+        "raw_value": "Misc", "canonical": "GENERAL", "decided_by": "model", "tickets": "176",
+        "confidence": "0.80", "reason": "the model's own words",
+        "countersigned_by": "ujjwal.gupta", "countersign_reason": "calibration says so",
+    }
+    path = _seed(tmp_path, [reviewed])
+
+    run = cat.ClassificationRun(decided_by_code={}, decided_by_model={"Sprinkler": "FIRE_SAFETY"},
+                                confidence={"Sprinkler": 1.0}, reasons={"Sprinkler": "new"})
+    cat.write_seed(run, {"Sprinkler": 213, "Misc": 176}, path, merge=True)
+
+    after = {r["raw_value"]: r for r in csv.DictReader(path.open(newline="", encoding="utf-8"))}
+    assert set(after) == {"Misc", "Sprinkler"}, "the merge lost or invented a row"
+    # Everything about the untouched decision survives, including the signature the
+    # confidence gate reads and the model's original words.
+    for field_ in ("canonical", "decided_by", "confidence", "reason",
+                   "countersigned_by", "countersign_reason"):
+        assert after["Misc"][field_] == reviewed[field_], field_
+
+
+def test_a_merge_refreshes_ticket_counts_because_those_describe_the_delivery(tmp_path):
+    """The one field a carried row updates: a count is a fact about the data, not
+    about the decision, and a stale one makes the seed disagree with the table."""
+    path = _seed(tmp_path, [
+        {"raw_value": "Misc", "canonical": "GENERAL", "decided_by": "model", "tickets": "176",
+         "confidence": "0.80", "reason": "r", "countersigned_by": "x", "countersign_reason": "y"},
+    ])
+    cat.write_seed(cat.ClassificationRun(decided_by_code={}, decided_by_model={}),
+                   {"Misc": 999}, path, merge=True)
+    rows = list(csv.DictReader(path.open(newline="", encoding="utf-8")))
+    assert rows[0]["tickets"] == "999"
+    assert rows[0]["countersigned_by"] == "x", "refreshing a count must not touch the decision"
+
+
+@pytest.mark.integration
+def test_the_committed_seed_already_decides_every_label_in_this_delivery(conn):
+    """So an incremental run on the canonical file is free: zero labels, zero tokens.
+
+    This is the claim that makes `make agents` safe to run on every ingest. If a
+    future delivery lands with new spellings this goes red, which is the signal
+    that an agent run is owed -- exactly the intent.
+    """
+    labels = cat.load_labels_from_db()
+    assert len(labels) == 70
+    assert cat.new_labels(labels) == [], (
+        "labels in bronze that the seed has never decided — run `make agents`"
+    )
+
+
+@pytest.mark.integration
+def test_a_no_op_merge_leaves_the_committed_seed_byte_identical(conn):
+    """The property that makes running it per delivery harmless."""
+    before = cat.SEED_FILE.read_bytes()
+    try:
+        cat.write_seed(cat.ClassificationRun(decided_by_code={}, decided_by_model={}),
+                       dict(cat.load_labels_from_db()), merge=True)
+        assert cat.SEED_FILE.read_bytes() == before
+    finally:
+        cat.SEED_FILE.write_bytes(before)
