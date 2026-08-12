@@ -105,22 +105,16 @@ CREATE TABLE IF NOT EXISTS public.agent_runs (
     -- the view below and binary floating point makes a sum depend on row order.
     seconds           NUMERIC(10, 3) CHECK (seconds >= 0),
 
-    -- WHEN IT RAN, and how we know — the pair is the point.
+    -- WHEN IT RAN — read as an UPPER BOUND. No committed artefact records a
+    -- timestamp of its own, so this is when git first saw the file that reported
+    -- the run. NULL when git cannot vouch for the bytes; see the loader.
     --
-    -- Not one of the three committed artefacts records a timestamp of its own.
-    -- So the only committed evidence of when a run happened is when git first
-    -- saw the file that reported it, and `ran_at_source = 'git-commit'` says so
-    -- on every row rather than in a comment the querier will not read. Read it
-    -- as an UPPER BOUND: the run happened at or before this instant.
-    --
-    -- ran_at_source has exactly one legal value today, which is the honest state
-    -- of the world and not an oversight. The flip condition is concrete: when the
-    -- agents start stamping their own artefacts with a finished-at time, add
-    -- 'artefact' to the CHECK, prefer it over the git date, and this column stops
-    -- being a constant. Until then it is a warning label on a number that would
-    -- otherwise be read as a run time.
+    -- A `ran_at_source` column used to sit here holding the constant
+    -- 'git-commit'. A column with one legal value carries no information, so it
+    -- was deleted (and the ALTER below removes it from databases that have it).
+    -- Add it back the day an artefact stamps its own finished-at time and the
+    -- two sources can disagree.
     ran_at            TIMESTAMPTZ,
-    ran_at_source     TEXT        CHECK (ran_at_source IN ('git-commit')),
 
     -- When the LOADER saw it. Deliberately never substituted for ran_at: a
     -- coalesce(ran_at, loaded_at) would bucket every historic run into the month
@@ -159,8 +153,6 @@ CREATE TABLE IF NOT EXISTS public.agent_runs (
     -- A timestamp with no stated provenance is the failure mode this table is
     -- most likely to grow into. Made unrepresentable rather than merely
     -- discouraged, the way silver makes "resolved before it was created" so.
-    CONSTRAINT agent_runs_time_has_provenance
-        CHECK ((ran_at IS NULL) = (ran_at_source IS NULL)),
 
     -- THE NATURAL KEY, and the whole of the idempotency story.
     --
@@ -208,8 +200,8 @@ CREATE TABLE IF NOT EXISTS public.agent_runs (
 -- who sees runs=2, billable_runs=1 knows to ask, where a reader who only sees
 -- billable totals never learns the replay existed.
 --
--- month is NULL for runs whose ran_at could not be established (see
--- ran_at_source). That bucket is not an error and not a zero; it is the runs this
+-- month is NULL for runs whose ran_at could not be established. That bucket is
+-- not an error and not a zero; it is the runs this
 -- view cannot attribute to a month, and it is grouped and displayed rather than
 -- filtered out, because a cost report that silently omits what it cannot date is
 -- worse than one that admits to a gap.
@@ -218,6 +210,14 @@ CREATE TABLE IF NOT EXISTS public.agent_runs (
 -- and the aggregate is free. Flip condition is the same one — a materialised view
 -- becomes worth its staleness somewhere past a million rows.
 -- ---------------------------------------------------------------------------
+-- `ran_at_source` was removed after it shipped. CREATE TABLE IF NOT EXISTS skips
+-- the WHOLE statement on a database that already has the table, so a column
+-- deleted from the definition above survives on every existing database and
+-- nowhere else -- the same trap silver.run_id documents from the other
+-- direction. The constraint goes first: it references the column.
+ALTER TABLE public.agent_runs DROP CONSTRAINT IF EXISTS agent_runs_time_has_provenance;
+ALTER TABLE public.agent_runs DROP COLUMN IF EXISTS ran_at_source;
+
 CREATE OR REPLACE VIEW public.agent_cost_by_month AS
 SELECT
     date_trunc('month', ran_at)::date                   AS month,

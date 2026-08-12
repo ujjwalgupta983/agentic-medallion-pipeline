@@ -1,46 +1,26 @@
 """Agent cost accounting — the numbers out of agent_output/ and into a table.
 
-Both agents already measure what they cost. They write it to JSON files under
-`agent_output/`, one file per run, overwritten by the next run, where nothing can
-aggregate them and nothing keeps yesterday's figure. This module moves those
-numbers into `public.agent_runs` so the question the review asks — "what have the
-agents cost this month" — has an answer that is a query rather than an
-archaeology exercise across three files with three different shapes.
+Both agents already measure what they cost, into JSON under `agent_output/` where
+nothing can aggregate them. This loads those numbers into `public.agent_runs` so
+"what have the agents cost this month" is a query rather than an archaeology
+exercise across three files with three different shapes.
 
-WHY A LOADER OVER COMMITTED ARTEFACTS, AND NOT AN INSERT INSIDE EACH AGENT.
+A LOADER OVER COMMITTED ARTEFACTS, not an INSERT inside each agent. The obvious
+alternative is one line in categories.py and one in quality.py. It is worse here:
+the numbers already exist on disk, committed and reviewed, so a loader can be
+verified today against real data, where instrumentation could only be verified by
+spending an API key — making it the least-tested code in the tree. It also keeps
+Postgres out of the agent path, so a successful classification is not reported as
+failed because a container was down. And it makes the table a projection of the
+artefact a human signed off, which is the relationship silver has with bronze.
 
-The alternative is one line in categories.py and one in quality.py, writing a row
-at the moment the completion returns. It is the obvious design and it is worse
-here, for three reasons that are about this repository and not about taste:
+WHAT THE SEAM COSTS: an agent run whose artefact was never committed is invisible
+here. Overwrite classification_run.json twice before committing and the middle run
+never existed. Tolerable while runs are hand-driven and rare; the fix when
+anything runs on a schedule is an append-only agent_output/runs.jsonl, not
+abandoning this loader.
 
-  1. The numbers already exist on disk, committed, reviewed and cited in the
-     README. A loader can be written, run and verified today against real data.
-     An instrumented agent can only be verified by spending an API key, and
-     `make agents` is the one entry point in this project that needs one — so the
-     instrumentation would be the least-tested code in the tree.
-  2. It keeps the database out of the agent path entirely. `make agents` works
-     with no Postgres at all today, and a run that classified 70 labels
-     successfully should not be reported as failed because a container was down.
-  3. The agents' output files are the artefact a human reviews. Making the table
-     a projection of the reviewed artefact means the table cannot disagree with
-     the document the reviewer signed off — which is exactly the relationship
-     silver has with bronze.
-
-WHAT THAT SEAM COSTS, stated plainly because it is a real hole: an agent run
-whose artefact was never committed is invisible to this table. Overwrite
-`classification_run.json` twice before committing and the middle run never
-existed. `make eval-live` writes `eval_offline.json`'s sibling `eval_live.json`
-and this loader will read it, but only once someone commits it. That is a
-tolerable gap while runs are hand-driven and rare — three artefacts exist in
-total — and it stops being tolerable the moment anything runs an agent on a
-schedule. At that point the right fix is not to abandon this loader but to have
-the agents append a JSON line per run to an `agent_output/runs.jsonl` that is
-never overwritten, and point the loader at that.
-
-The other consequence: `ran_at` is the git commit date of the artefact, because
-none of the three files records a time of its own. See sql/agent_runs.sql.
-
-Run it:
+`ran_at` is the artefact's git commit date, because no file records its own time.
 
     uv run python -m pipeline.agents.telemetry           # load, then report
     uv run python -m pipeline.agents.telemetry --report  # report only
@@ -157,7 +137,6 @@ class AgentRun:
     completion_tokens: int | None = None
     seconds: float | None = None
     ran_at: datetime | None = None
-    ran_at_source: str | None = None
     detail: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -202,10 +181,10 @@ def _subset(doc: dict[str, Any], keys: Sequence[str]) -> dict[str, Any]:
 
 
 def _classification_run(
-    doc: dict[str, Any], source: str, when: tuple[datetime | None, str | None]
+    doc: dict[str, Any], source: str, when: datetime | None
 ) -> tuple[list[AgentRun], list[str]]:
     """agent_output/classification_run.json — one production run of the classifier."""
-    ran_at, ran_at_source = when
+    ran_at = when
     row = AgentRun(
         agent=CLASSIFY_AGENT,
         run_kind=PRODUCTION,
@@ -223,7 +202,6 @@ def _classification_run(
         completion_tokens=_absent_or(int, doc, "completion_tokens", source),
         seconds=_absent_or(float, doc, "seconds", source),
         ran_at=ran_at,
-        ran_at_source=ran_at_source,
         detail=_subset(doc, ("labels_total", "decided_by_code", "decided_by_model",
                              "agent_share")),
     )
@@ -231,10 +209,10 @@ def _classification_run(
 
 
 def _quality_rules(
-    doc: dict[str, Any], source: str, when: tuple[datetime | None, str | None]
+    doc: dict[str, Any], source: str, when: datetime | None
 ) -> tuple[list[AgentRun], list[str]]:
     """agent_output/dq_rules.json — one production run of the quality agent."""
-    ran_at, ran_at_source = when
+    ran_at = when
     row = AgentRun(
         agent=QUALITY_AGENT,
         run_kind=PRODUCTION,
@@ -247,14 +225,13 @@ def _quality_rules(
         completion_tokens=_absent_or(int, doc, "completion_tokens", source),
         seconds=_absent_or(float, doc, "seconds", source),
         ran_at=ran_at,
-        ran_at_source=ran_at_source,
         detail=_subset(doc, ("profile_bytes", "entries_returned", "accepted", "silent_zero")),
     )
     return [row], []
 
 
 def _eval_report(
-    doc: dict[str, Any], source: str, when: tuple[datetime | None, str | None]
+    doc: dict[str, Any], source: str, when: datetime | None
 ) -> tuple[list[AgentRun], list[str]]:
     """agent_output/eval_*.json — one row per REPEAT, not per variant.
 
@@ -269,7 +246,7 @@ def _eval_report(
     say "this variant ran and cost nothing", which is a different and false claim
     from "this variant has never run".
     """
-    ran_at, ran_at_source = when
+    ran_at = when
     provenance = doc.get("source")
     if provenance not in EVAL_SOURCE_IS_BILLABLE:
         raise TelemetryError(
@@ -331,8 +308,7 @@ def _eval_report(
                     completion_tokens=_absent_or(int, repeat, "completion_tokens", here),
                     seconds=_absent_or(float, repeat, "seconds", here),
                     ran_at=ran_at,
-                    ran_at_source=ran_at_source,
-                    detail=_subset(repeat, ("asked", "answered", "correct", "accuracy",
+                                detail=_subset(repeat, ("asked", "answered", "correct", "accuracy",
                                             "coverage", "format_compliance",
                                             "enum_violations")),
                 )
@@ -346,10 +322,7 @@ class Shape:
 
     name: str
     marker: frozenset[str]
-    read: Callable[
-        [dict[str, Any], str, tuple[datetime | None, str | None]],
-        tuple[list[AgentRun], list[str]],
-    ]
+    read: Callable[[dict[str, Any], str, datetime | None], tuple[list[AgentRun], list[str]]]
 
 
 # Recognised by CONTENT, not by filename. `--out` lets evaluate.py write its
@@ -381,23 +354,29 @@ def _git(*args: str) -> str | None:
     return done.stdout if done.returncode == 0 else None
 
 
-def committed_at(path: Path) -> tuple[datetime | None, str | None]:
-    """When git last committed these exact bytes, and how we know.
+def committed_at(path: Path) -> datetime | None:
+    """When git last committed these exact bytes — the run's upper bound.
 
-    Returns (None, None) when the file differs from HEAD or is untracked. That
+    None when the file differs from HEAD or is untracked. That
     check is the point rather than a nicety: `git log -1` on a modified file
     returns the date of the LAST COMMITTED version, which would date a brand-new
     run to whenever the previous one was committed — a wrong timestamp that looks
     entirely plausible in a monthly report. Unknown is the better answer, and the
     view has a bucket for it.
+
+    Git is the only source of a timestamp here because not one of the three
+    artefacts records its own. An earlier version stored that fact in a
+    `ran_at_source` column, which could hold exactly one value and therefore
+    carried no information; it is a comment now. Add the column back the day an
+    artefact starts recording its own time and the two sources can disagree.
     """
     dirty = _git("status", "--porcelain", "--", str(path))
     if dirty is None or dirty.strip():
-        return (None, None)
+        return None
     stamp = _git("log", "-1", "--format=%cI", "--", str(path))
     if stamp is None or not stamp.strip():
-        return (None, None)
-    return (datetime.fromisoformat(stamp.strip()), "git-commit")
+        return None
+    return datetime.fromisoformat(stamp.strip())
 
 
 def _relative(path: Path) -> str:
@@ -447,7 +426,6 @@ _COLUMNS: tuple[str, ...] = (
     "completion_tokens",
     "seconds",
     "ran_at",
-    "ran_at_source",
     "source_artefact",
     "record_locator",
     "record_sha256",
@@ -534,7 +512,6 @@ def load(conn: Connection, paths: Sequence[Path] | None = None) -> LoadResult:
             run.completion_tokens,
             run.seconds,
             run.ran_at,
-            run.ran_at_source,
             run.source_artefact,
             run.record_locator,
             run.record_sha256,
@@ -585,88 +562,70 @@ class MonthRow:
     seconds: float
 
 
-@dataclass(frozen=True)
-class Price:
-    """A model rate, with where it came from. All three or none — see below."""
-
-    usd_per_mtok_in: float
-    usd_per_mtok_out: float
-    source: str
-
-    def usd(self, prompt_tokens: int, completion_tokens: int) -> float:
-        return (
-            prompt_tokens * self.usd_per_mtok_in + completion_tokens * self.usd_per_mtok_out
-        ) / 1_000_000
-
-
 def cost_by_month(conn: Connection) -> list[MonthRow]:
     with conn.cursor() as cur:
         cur.execute(_BY_MONTH)
         return [MonthRow(*row) for row in cur.fetchall()]
 
 
-def render_summary(rows: Sequence[MonthRow], *, today: date, price: Price | None = None) -> str:
+# NO CURRENCY, and no machinery for one. An earlier version took --price-in,
+# --price-out and --price-source and rendered a USD column. It was deleted
+# unused: no rate is committed anywhere in this repository, every artefact names
+# a `:free` model, and a flag nobody has ever passed is a feature only in the
+# sense that it has tests. Tokens and seconds are what is stored, which is what
+# the review actually asked for. Multiply them by a rate in a spreadsheet the
+# day there is one to multiply by; that is a smaller change than the flags were.
+_COVERAGE = """  COVERAGE — read this before quoting a total.
+    {counted} of {billable} billable run(s) recorded both token counts; the sums above
+    cover only those. Replays are excluded from every sum: their tokens are a copy of
+    the call being replayed, so counting them bills one call twice. Runs whose artefact
+    was never committed do not appear here at all — see the module docstring."""
+
+
+def render_summary(rows: Sequence[MonthRow], *, today: date) -> str:
     """The review's question, rendered. Never a number without its denominator."""
-    out: list[str] = []
-    out.append("")
-    out.append("  AGENT COST BY MONTH   (public.agent_cost_by_month)")
-    out.append("")
     if not rows:
-        out.append("  No agent runs recorded yet. Load some:")
-        out.append("    uv run python -m pipeline.agents.telemetry")
-        out.append("")
-        return "\n".join(out)
+        return (
+            "\n  AGENT COST BY MONTH   (public.agent_cost_by_month)\n\n"
+            "  No agent runs recorded yet. Load some:\n"
+            "    uv run python -m pipeline.agents.telemetry\n"
+        )
 
     head = (
         f"  {'month':<9} {'agent':<22} {'runs':>5} {'bill':>5} {'replay':>7} "
         f"{'in':>8} {'out':>8} {'total':>8} {'secs':>8}"
     )
-    if price is not None:
-        head += f" {'USD':>10}"
-    out.append(head)
-    out.append("  " + "-" * (len(head) - 2))
+    rule = "  " + "-" * (len(head) - 2)
+    out = ["", "  AGENT COST BY MONTH   (public.agent_cost_by_month)", "", head, rule]
 
     for row in rows:
         month = row.month.strftime("%Y-%m") if row.month else "(unknown)"
-        line = (
+        out.append(
             f"  {month:<9} {row.agent:<22} {row.runs:>5} {row.billable_runs:>5} "
             f"{row.replayed_runs:>7} {row.prompt_tokens:>8,} {row.completion_tokens:>8,} "
             f"{row.total_tokens:>8,} {row.seconds:>8.1f}"
         )
-        if price is not None:
-            line += f" {price.usd(row.prompt_tokens, row.completion_tokens):>10.4f}"
-        out.append(line)
 
-    runs = sum(r.runs for r in rows)
-    billable = sum(r.billable_runs for r in rows)
-    replayed = sum(r.replayed_runs for r in rows)
-    counted = sum(r.billable_runs_counted for r in rows)
-    undated = sum(r.runs for r in rows if r.month is None)
-    tokens_in = sum(r.prompt_tokens for r in rows)
-    tokens_out = sum(r.completion_tokens for r in rows)
+    def total(field: str) -> int:
+        return sum(getattr(r, field) for r in rows)
 
-    out.append("  " + "-" * (len(head) - 2))
-    total_line = (
-        f"  {'TOTAL':<9} {'':<22} {runs:>5} {billable:>5} {replayed:>7} "
-        f"{tokens_in:>8,} {tokens_out:>8,} "
-        f"{sum(r.total_tokens for r in rows):>8,} {sum(r.seconds for r in rows):>8.1f}"
-    )
-    if price is not None:
-        total_line += f" {price.usd(tokens_in, tokens_out):>10.4f}"
-    out.append(total_line)
-    out.append("")
+    out += [
+        rule,
+        f"  {'TOTAL':<9} {'':<22} {total('runs'):>5} {total('billable_runs'):>5} "
+        f"{total('replayed_runs'):>7} {total('prompt_tokens'):>8,} "
+        f"{total('completion_tokens'):>8,} {total('total_tokens'):>8,} "
+        f"{sum(r.seconds for r in rows):>8.1f}",
+        "",
+    ]
 
-    # THIS MONTH — the literal question the review asks. Reported over the same
-    # denominators as everything else, and reported as "nothing recorded" rather
-    # than as 0 tokens when the month is genuinely empty, because those are
-    # different answers.
+    # THIS MONTH — the literal question the review asks. "No run is dated to this
+    # month" and "0 tokens this month" are different answers, so only one is given.
     this_month = date(today.year, today.month, 1)
     current = [r for r in rows if r.month == this_month]
     label = this_month.strftime("%Y-%m")
     if current:
         out.append(
-            f"  THIS MONTH ({label}): "
-            f"{sum(r.prompt_tokens for r in current):,} in + "
+            f"  THIS MONTH ({label}): {sum(r.prompt_tokens for r in current):,} in + "
             f"{sum(r.completion_tokens for r in current):,} out = "
             f"{sum(r.total_tokens for r in current):,} tokens over "
             f"{sum(r.billable_runs for r in current)} billable run(s), "
@@ -675,59 +634,11 @@ def render_summary(rows: Sequence[MonthRow], *, today: date, price: Price | None
     else:
         out.append(f"  THIS MONTH ({label}): no agent run is dated to this month.")
 
-    # COVERAGE. Every number above is a sum over a population, and this is that
-    # population — the house rule gold.verify enforces for business metrics,
-    # applied to the metrics about ourselves.
-    out.append("")
-    out.append("  COVERAGE — read this before quoting a total.")
-    out.append(
-        f"    {counted} of {billable} billable run(s) recorded both token counts; the sums "
-        f"above cover only those."
-    )
-    if replayed:
-        out.append(
-            f"    {replayed} run(s) are cassette REPLAYS and are excluded from every sum. "
-            f"Their tokens are a"
-        )
-        out.append(
-            "    copy of the call being replayed, not a second expenditure; counting "
-            "them bills one call twice."
-        )
-    if undated:
-        out.append(
-            f"    {undated} run(s) sit in the (unknown) month bucket: their artefact carries "
-            f"no timestamp and"
-        )
-        out.append(
-            "    its bytes differ from HEAD, so not even the git commit date describes them."
-        )
-    out.append(
-        "    Runs whose artefact was never committed do not appear here at all — see the "
-        "module docstring."
-    )
-
-    out.append("")
-    if price is None:
-        out.append(
-            "  NO CURRENCY FIGURE. No model price is committed in this repository and the "
-            "model every"
-        )
-        out.append(
-            "  artefact names is a `:free` tier, so the only defensible dollar figure today "
-            "is $0.00 —"
-        )
-        out.append(
-            "  which is indistinguishable from 'we do not know the rate'. Pass --price-in, "
-            "--price-out"
-        )
-        out.append("  and --price-source to render one; tokens are what is stored.")
-    else:
-        out.append(f"  PRICE APPLIED AT RENDER TIME, not stored: {price.source}")
-        out.append(
-            f"  ${price.usd_per_mtok_in:g}/Mtok in, ${price.usd_per_mtok_out:g}/Mtok out. "
-            f"Restate history by re-running with a different rate."
-        )
-    out.append("")
+    # Every number above is a sum over a population, and this is that population —
+    # the house rule gold.verify enforces for business metrics, applied to the
+    # metrics about ourselves.
+    out += ["", _COVERAGE.format(
+        counted=total("billable_runs_counted"), billable=total("billable_runs")), ""]
     return "\n".join(out)
 
 
@@ -744,24 +655,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - entry poin
     )
     parser.add_argument("artefacts", nargs="*", type=Path, help="artefacts to load (default: all)")
     parser.add_argument("--report", action="store_true", help="report only, load nothing")
-    parser.add_argument("--price-in", type=float, default=None, help="USD per million in-tokens")
-    parser.add_argument("--price-out", type=float, default=None, help="USD per million out-tokens")
-    parser.add_argument(
-        "--price-source",
-        default=None,
-        help="where the rate came from and when, e.g. 'openrouter.ai/models, read 2026-08-12'",
-    )
     args = parser.parse_args(argv)
-
-    supplied = [a is not None for a in (args.price_in, args.price_out, args.price_source)]
-    # All three or none. A rate with no stated origin is exactly the fabricated
-    # number sql/agent_runs.sql refuses to store, and it would be no better for
-    # arriving on the command line.
-    if any(supplied) and not all(supplied):
-        parser.error("--price-in, --price-out and --price-source must be given together")
-    price = (
-        Price(args.price_in, args.price_out, args.price_source) if all(supplied) else None
-    )
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     conn = db.connect()
@@ -781,7 +675,7 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover - entry poin
             )
             for note in result.notes:
                 print(f"    note: {note}")
-        print(render_summary(cost_by_month(conn), today=date.today(), price=price))
+        print(render_summary(cost_by_month(conn), today=date.today()))
     finally:
         conn.close()
     return 0

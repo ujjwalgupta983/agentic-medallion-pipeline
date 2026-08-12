@@ -472,38 +472,30 @@ def is_test_row(
 CATEGORY_MAP_FILE = ROOT / "seeds" / "category_map.csv"
 
 # THE APPROVAL GATE — and the measurement that argues against its own threshold.
-# Both halves are true, and writing down only the first would be dishonest.
 #
-# What it does: a `decided_by = model` row whose confidence is below this floor
-# does not reach silver unless a human has countersigned that specific mapping.
-# That is the difference between a convention and a checkpoint. `decided_by`
-# already recorded who decided; a provenance column nothing enforces is a note.
+# A `decided_by = model` row below this floor does not reach silver unless a human
+# has countersigned that specific mapping. That is the difference between a
+# convention and a checkpoint: `decided_by` already recorded who decided, and a
+# provenance column nothing enforces is a note.
 #
-# What the evidence says. `make eval` scored the 31 model answers in the
-# committed seed and split them on the prompt's own 0.9 instruction
-# (agent_output/eval_offline.json): the four sub-0.9 answers were 4/4 CORRECT,
-# the 27 at-or-above were 26/27, and the single error — 'DELETE ME' -> UNKNOWN,
-# which a human later corrected to TEST — arrived at confidence 1.00. On this
-# sample the floor selects exactly the wrong rows. It is not a correctness
+# But `make eval` split the 31 model answers on the prompt's own 0.9 instruction
+# (agent_output/eval_offline.json) and the four sub-0.9 answers were 4/4 CORRECT,
+# the 27 at-or-above 26/27, and the single error arrived at confidence 1.00. On
+# this sample the floor selects exactly the wrong rows. It is not a correctness
 # filter and must not be described as one.
 #
-# So the floor does not decide the mapping; it decides WHO HAS TO LOOK. Refusing
-# on the number alone would withhold '???', 'Maintenance', 'Misc' and 'Other'
-# and drop the 517 tickets behind them into `category_unmapped` — measured on a
-# full load, the flag moves 5 -> 522 and 89 otherwise-clean rows become flagged
-# — on the strength of a signal this repo has measured as uninformative. All
-# four are countersigned in the seed, so the gate is enforced today AND admits
-# everything: the pipeline's output is unchanged, which is the honest outcome
-# when a human looks and the measurement supports what they see.
+# So it decides WHO HAS TO LOOK, not what the mapping is. Refusing on the number
+# alone would withhold '???', 'Maintenance', 'Misc' and 'Other' and drop their
+# 517 tickets into category_unmapped — measured, the flag moves 5 -> 522 — on a
+# signal measured here as uninformative. All four are countersigned, so the gate
+# is enforced today and admits everything: output is unchanged.
 #
-# WHAT WOULD FLIP THIS. Four sub-0.9 answers on one file is not a calibration
-# curve — it is too small to conclude anything in either direction, including
-# the conclusion above. Re-measure on more data: a second source file, or the
-# independently-produced hand labels docs/REVIEW.md P2 asks for. If sub-floor
-# answers are then measurably worse, the floor earns the right to withhold
-# outright rather than merely demand a signature. If they are measurably no
-# worse on a sample large enough to say so, delete the floor rather than keep a
-# checkpoint no evidence supports.
+# FLIP CONDITION. Four answers is not a calibration curve; it is too small to
+# conclude anything, including the above. Re-measure on a second source file or
+# on the independent hand labels docs/REVIEW.md P2 asks for. If sub-floor answers
+# are then measurably worse, the floor earns the right to withhold outright. If
+# they are measurably no worse, delete it rather than keep a checkpoint no
+# evidence supports.
 CONFIDENCE_FLOOR = 0.9
 
 

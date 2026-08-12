@@ -76,70 +76,33 @@ VALUES %s
 # Quality-flag telemetry and the drift alarm
 # --------------------------------------------------------------------------- #
 
-# THE ALERTING BOUNDARY. A flag whose share of the load moves by more than this,
-# relative to the previous successful run, produces a warning.
+# THE ALERTING BOUNDARY. A flag whose SHARE of the load moves by more than this,
+# against the previous successful run, warns.
 #
-# WHY A SHARE AND NOT A RAW COUNT. The counts are what gets persisted — they are
-# the durable fact — but the comparison is between rates, because bronze is
-# append-only across files (its natural key is (source_file, source_row) for
-# exactly that reason). The day a second file lands, every flag count rises with
-# the row count, and an alarm on counts would fire eleven times to tell you that
-# more data arrived. The rate is the quantity the alarm is actually about: "a
-# column quietly getting emptier" is a change in the share of rows that fail to
-# parse, whether or not the file grew.
+# A share and not a count, because bronze is append-only across files: the day a
+# second file lands every count rises with the row count, and an alarm on counts
+# fires eleven times to announce that more data arrived. "A column quietly
+# getting emptier" is a change in rate.
 #
-# WHY 0.20, AND WHAT IT IS ABSORBING. Not measurement noise — there is none.
-# Silver is a full refresh of a deterministic transform, so two consecutive runs
-# over the same source produce byte-identical counts. Measured on this repo:
+# 0.20 is not a tolerance for jitter — there is no jitter. Silver is a full
+# refresh of a deterministic transform, and two consecutive runs over the same
+# source were measured at differing = 0 over compared = 11 flags. So the number
+# says how much the INPUT may change before somebody looks, not how much noise to
+# swallow. It is deliberately trigger-happy at the small end: sla_invalid needs
+# 827 rows to move, category_unmapped needs 2 — and category_unmapped moving is
+# exactly the event worth a log line, because it means the agent's map stopped
+# covering a value.
 #
-#     uv run python -m pipeline.run && uv run python -m pipeline.run
-#     SELECT count(*) FILTER (WHERE a.rows_flagged <> b.rows_flagged) AS differing,
-#            count(*)                                                 AS compared
-#       FROM public.pipeline_run_flags a
-#       JOIN public.pipeline_run_flags b USING (flag)
-#      WHERE a.run_id = (SELECT min(run_id) FROM public.pipeline_run_flags)
-#        AND b.run_id = (SELECT max(run_id) FROM public.pipeline_run_flags);
-#     -- differing = 0, compared = 11
+# IT WARNS, IT DOES NOT FAIL. The grain gate fails the build because bronze
+# disagreeing with silver has no legitimate reading. Drift is evidence, not a
+# verdict: a 25% move in cost_invalid looks identical whether the source changed
+# its sentinel or the transform regressed. A false failure blocks silver's only
+# writer; a false warning costs one queryable line. Promote a specific case to
+# fail-hard the way transform.MIN_CREATED_AT_PARSED already does.
 #
-# The run-over-run noise floor is exactly zero, so this threshold is not a
-# tolerance for jitter; it is a statement about how much the INPUT is allowed to
-# change before somebody should look.
-#
-# The compromise it makes, stated with the numbers that force it. Measured on
-# the current file (`SELECT flag, rows_flagged FROM public.pipeline_run_flags`),
-# the eleven flags span 5 rows (category_unmapped) to 4,136 (sla_invalid). At
-# 20%, sla_invalid needs 827 rows to move before it warns — far outside anything
-# a similar file would produce by chance, and safely inside "something changed".
-# category_unmapped needs 2. That end is deliberately trigger-happy and it is the
-# right side to err on for that flag specifically: category_unmapped is the one
-# that says the classification agent's map has stopped covering a value, and two
-# newly-uncovered values is precisely the event worth a line in the run log.
-#
-# Rejected, with what would flip each:
-#
-#   * A per-flag threshold table. Right in principle, indefensible today —
-#     eleven numbers fitted to no history are eleven guesses wearing more
-#     precision than one. Flip: once ~30 runs exist to fit them to.
-#   * An absolute floor ("ignore moves under N rows") to quiet the small flags.
-#     On this vocabulary that would silence exactly the flags whose small counts
-#     make them informative. Flip: the first time a small flag warns twice and
-#     nobody acts on it.
-#   * A proper test — Poisson or chi-square per flag — instead of a flat
-#     percentage. That is the correct answer and it needs a variance estimated
-#     from history. Flip: same ~30 runs.
-#
-# IT WARNS. IT DOES NOT FAIL. The grain gate is the thing that fails the build,
-# and it fails on a fact with no legitimate reading: bronze and silver disagreeing
-# on how many rows exist is always a bug. Flag drift is evidence, not a verdict —
-# a 25% move in cost_invalid looks identical whether the source changed its
-# sentinel, the business changed, or the transform regressed, and this alarm
-# cannot tell them apart. The costs are wildly asymmetric: a false failure blocks
-# the only writer silver has, so gold serves yesterday's numbers because a
-# legitimately noisier file arrived, while a false warning costs one line in the
-# log and one in pipeline_runs.detail, where it stays queryable forever. The
-# model for promoting a specific case to fail-hard already exists —
-# transform.MIN_CREATED_AT_PARSED is a single flag whose collapse can only mean a
-# parser broke, and it raises. A generic alarm warns; a specific invariant fails.
+# The three rejected alternatives — a per-flag table, an absolute row floor, a
+# Poisson test — and the flip condition for each are in docs/layers.md. They all
+# need run history this repo does not have yet.
 FLAG_DRIFT_THRESHOLD = 0.20
 
 

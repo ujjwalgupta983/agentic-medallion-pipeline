@@ -68,6 +68,10 @@ _HASH_SEP = "\x1f"
 _CHANGED_LOG_CAP = 20
 
 
+class EmptyDelivery(RuntimeError):
+    """The file has no header line, so there is nothing to key rows by."""
+
+
 # --------------------------------------------------------------------------- #
 # Header drift
 # --------------------------------------------------------------------------- #
@@ -259,8 +263,9 @@ def read_rows(path: Path | None = None) -> Iterator[BronzeRow]:
     # that never happened. Costs nothing when there is no BOM.
     with path.open(newline="", encoding="utf-8-sig") as fh:
         reader = csv.reader(fh)
-        header = tuple(h.strip() for h in next(reader))
+        header = read_header(path)
         keys = dedupe_column_names(header)
+        next(reader)  # the header line, already parsed above
 
         for line_no, raw in enumerate(reader, start=1):
             if len(raw) != len(keys):
@@ -286,10 +291,25 @@ def read_rows(path: Path | None = None) -> Iterator[BronzeRow]:
 
 
 def read_header(path: Path | None = None) -> tuple[str, ...]:
-    """The file's header, stripped. Separate so drift can be checked cheaply."""
+    """The file's header, stripped. Separate so drift can be checked cheaply.
+
+    A file with no header at all is an EmptyDelivery rather than a bare
+    `StopIteration`. `next()` on an exhausted reader raises with no message, so
+    the pipeline summary printed `FAILED: StopIteration:` and named neither the
+    file nor the reason — the one failure mode this module is written to avoid.
+    An empty file is also the likeliest accident in this whole path: a truncated
+    download, an unmounted volume, a `head -0` in a script.
+    """
     path = path or DATA_FILE
     with path.open(newline="", encoding="utf-8-sig") as fh:
-        return tuple(h.strip() for h in next(csv.reader(fh)))
+        row = next(csv.reader(fh), None)
+    if row is None:
+        raise EmptyDelivery(
+            f"{path} has no header line — the file is empty. Nothing was loaded. "
+            f"An empty delivery is not the same as a delivery of zero rows: a file "
+            f"with a header and no data lands cleanly as 0 rows."
+        )
+    return tuple(h.strip() for h in row)
 
 
 # --------------------------------------------------------------------------- #

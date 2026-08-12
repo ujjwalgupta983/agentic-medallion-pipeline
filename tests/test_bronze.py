@@ -857,3 +857,36 @@ def test_failed_stage_does_not_commit_partial_work(conn):
 
     assert rows == 0, "partial work was committed by the failure handler"
     assert status == "failed", "the failure itself must still be recorded"
+
+
+def test_an_empty_file_is_named_as_empty_rather_than_raising_stopiteration(tmp_path):
+    """The one failure mode this module exists to prevent, found in this module.
+
+    `next(csv.reader(fh))` on a zero-byte file raises StopIteration with no
+    message, so `pipeline.run` printed `FAILED: StopIteration:` — naming neither
+    the file, nor the reason, nor what to do. Every other failure here names its
+    cause; this one named nothing, which made an empty file look like a bug in
+    the pipeline rather than a problem with the delivery.
+
+    An empty file is also the likeliest accident in this path: a truncated
+    download, an unmounted volume, a `head -0` in a script.
+    """
+    empty = tmp_path / "empty.csv"
+    empty.write_text("")
+    with pytest.raises(bronze.EmptyDelivery, match="no header line"):
+        bronze.read_header(empty)
+    with pytest.raises(bronze.EmptyDelivery, match="no header line"):
+        list(bronze.read_rows(empty))
+
+
+def test_a_header_with_no_data_rows_is_zero_rows_and_not_an_error(tmp_path):
+    """The distinction the error message above draws, asserted rather than claimed.
+
+    "The file is empty" and "the file delivered no rows" are different facts
+    about the world -- the first is an accident, the second can be a quiet
+    Sunday -- so only one of them raises.
+    """
+    header_only = tmp_path / "header_only.csv"
+    header_only.write_text(",".join(SOURCE_COLUMNS) + "\n")
+    assert bronze.read_header(header_only) == SOURCE_COLUMNS
+    assert list(bronze.read_rows(header_only)) == []

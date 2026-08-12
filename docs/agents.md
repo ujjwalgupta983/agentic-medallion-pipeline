@@ -155,11 +155,11 @@ Its limitation is stated rather than discovered: **an agent run whose artefact w
 invisible to the table.** Closing that means having the agents append to a never-overwritten
 `runs.jsonl`.
 
-There is **no currency column**. No model price is committed anywhere in this repo and the model every
-artefact names is a `:free` tier, so the only defensible dollar figure today is `$0.00` — which is
-indistinguishable from "we do not know the rate". Rates are supplied at render time with
-`--price-in`, `--price-out` and `--price-source`, all three or none: a price without a stated origin
-is refused.
+There is **no currency anywhere** — no column, and no flag to render one. An earlier version took
+`--price-in`, `--price-out` and `--price-source` and printed a USD column; it was deleted unused,
+because no rate is committed in this repo and every artefact names a `:free` model. The only
+defensible dollar figure today is `$0.00`, which is indistinguishable from "we do not know the rate".
+Tokens and seconds are what is stored; multiply them by a rate the day there is one to multiply by.
 
 ---
 

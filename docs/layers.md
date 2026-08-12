@@ -141,6 +141,31 @@ so the run-over-run noise floor is exactly zero. It warns and never fails: the g
 build because bronze ≠ silver has no legitimate reading, whereas a 25% move in `cost_invalid` looks
 identical whether the source changed its sentinel or the transform regressed.
 
+**Three alternatives were rejected, each because it needs run history this repo does not have.**
+`silver.py` points here rather than carrying the argument inline.
+
+| Rejected | Why | Flip condition |
+|---|---|---|
+| A per-flag threshold table | Right in principle, indefensible today — eleven numbers fitted to no history are eleven guesses wearing more precision than one | ~30 recorded runs to fit them to |
+| An absolute row floor ("ignore moves under N rows") to quiet the small flags | On this vocabulary it would silence exactly the flags whose small counts make them informative — `category_unmapped` is 5 rows and is the one that matters | The first time a small flag warns twice and nobody acts |
+| A Poisson or chi-square test per flag instead of a flat percentage | The correct answer. It needs a variance estimated from history | The same ~30 runs |
+
+The measurement behind 0.20, reproducible:
+
+```sql
+-- after: uv run python -m pipeline.run && uv run python -m pipeline.run
+SELECT count(*) FILTER (WHERE a.rows_flagged <> b.rows_flagged) AS differing,
+       count(*)                                                AS compared
+  FROM public.pipeline_run_flags a
+  JOIN public.pipeline_run_flags b USING (flag)
+ WHERE a.run_id = (SELECT min(run_id) FROM public.pipeline_run_flags)
+   AND b.run_id = (SELECT max(run_id) FROM public.pipeline_run_flags);
+-- differing = 0, compared = 11
+```
+
+At 20% the eleven flags span `sla_invalid` needing 827 rows to move and `category_unmapped`
+needing 2.
+
 ---
 
 ## Gold — what the business asks

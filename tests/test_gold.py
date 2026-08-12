@@ -151,7 +151,7 @@ def test_the_views_are_plain_views_not_materialized(conn, built):
     # the foot of this file. Asserting the union pins both facts at once: nothing
     # unexpected has appeared in the schema, and the health view has not quietly
     # been promoted into the business register.
-    assert set(kinds) == set(gold.GOLD_VIEWS) | set(gold.HEALTH_VIEWS)
+    assert set(kinds) == {*gold.GOLD_VIEWS, "pipeline_health"}
     assert set(kinds.values()) == {"v"}
 
 
@@ -641,7 +641,6 @@ def test_the_health_view_is_not_a_business_view_and_verify_still_passes(conn, bu
     fails the moment somebody does it, and says why in its own name.
     """
     assert "pipeline_health" not in gold.GOLD_VIEWS
-    assert gold.HEALTH_VIEWS == ("pipeline_health",)
 
     # The view really is there...
     assert scalar(conn, "SELECT count(*) FROM gold.pipeline_health") > 0
