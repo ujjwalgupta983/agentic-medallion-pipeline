@@ -16,7 +16,7 @@ flowchart LR
     B --> T --> S --> G
   end
 
-  subgraph off["THE AGENTS — make agents · run once, by a human"]
+  subgraph off["THE AGENTS — make agents · per delivery, by a human"]
     direction TB
     A2["Semantic classification<br/>70 labels to 11 categories"]
     A1["Data quality<br/>profile in, rules out"]
@@ -40,6 +40,12 @@ flowchart LR
   RUNS --> HEALTH
   G --> Q
 ```
+
+The agents run **per delivery, not once**. `make agents` sends the model only the labels
+`seeds/category_map.csv` does not already decide, so a delivery that introduces no new spellings
+costs zero tokens and makes no network call — which is what makes it safe to run on every ingest.
+Detection is free and deterministic and happens inside `make run`; classification is the keyed,
+human-reviewed step and stays outside it.
 
 One column of the source is classified by an agent, and its seed is read through a gate:
 `transform.load_category_map` withholds a model-decided mapping below `CONFIDENCE_FLOOR` unless a
