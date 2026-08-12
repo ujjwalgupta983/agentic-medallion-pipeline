@@ -16,6 +16,7 @@ import csv
 import textwrap
 
 import pytest
+from psycopg2.extras import Json, execute_values
 
 from pipeline import bronze
 from pipeline.config import DATA_FILE, EXPECTED_ROWS, SOURCE_COLUMNS
@@ -607,6 +608,197 @@ def test_a_re_run_does_not_restamp_the_rows_it_did_not_write(conn, delivery):
             "SELECT run_id FROM bronze.tickets WHERE source_file = %s", (delivery.name,)
         )
         assert cur.fetchone()[0] == landed.run_id
+
+
+# --------------------------------------------------------------------------- #
+# The insert count — the one condition under which rowcount is it
+#
+# `bronze._insert_batch` takes its count from `cur.rowcount`, which is the
+# batch's insert count only while the batch travels as a single page. That was a
+# comment, and a comment only reaches whoever reads it; these tests are what make
+# it a promise. The first produces the wrong answer against Postgres and then
+# watches bronze refuse to produce it, because a guard is worth having only if
+# the hazard is real. The last two keep the rejected alternative honest, in the
+# spirit of the pandas demonstrations above: `RETURNING` was a genuine option and
+# the reasons it lost should stay checkable rather than taken on trust.
+#
+# Nothing here commits. bronze.raw_tickets is one side of the grain gate, so a
+# stray probe row would fail every later bronze == silver check in the session.
+# --------------------------------------------------------------------------- #
+
+_PAGE_PROBE_FILE = "page_size_probe.csv"
+
+# The review's own sketch of the alternative, kept verbatim so the objection to
+# it is tested against the thing that was actually proposed.
+_DO_UPDATE_SKETCH = """
+INSERT INTO bronze.raw_tickets (record_metadata, record_content) VALUES %s
+ON CONFLICT (source_file, source_row) DO UPDATE
+   SET record_metadata = bronze.raw_tickets.record_metadata
+ WHERE bronze.raw_tickets.record_metadata ->> 'row_hash'
+       IS DISTINCT FROM excluded.record_metadata ->> 'row_hash'
+RETURNING 1
+"""
+
+
+def _page_probe_batch(costs) -> list[dict[str, object]]:
+    """A batch in exactly the shape `flush()` builds, for pushing through
+    bronze's own INSERT: one dict per row, `meta` and `content` as Json."""
+    return [
+        {
+            "meta": Json(
+                {
+                    "source_file": _PAGE_PROBE_FILE,
+                    "source_row": i,
+                    "row_hash": bronze.compute_row_hash(_content(cost=cost)),
+                }
+            ),
+            "content": Json(_content(cost=cost)),
+        }
+        for i, cost in enumerate(costs, start=1)
+    ]
+
+
+def _probe_rows_present(conn) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM bronze.raw_tickets WHERE source_file = %s",
+            (_PAGE_PROBE_FILE,),
+        )
+        return cur.fetchone()[0]
+
+
+@pytest.mark.integration
+def test_a_tuned_page_size_is_refused_because_rowcount_reports_only_the_last_page(conn):
+    """The wrong answer first, then the refusal.
+
+    Act one sends five rows through bronze's own INSERT at `page_size=2`.
+    `execute_values` splits that into pages of 2, 2 and 1 and leaves the cursor
+    holding the last, so five rows land and `cur.rowcount` says 1. Asserting that
+    all five landed is the load-bearing half: it shows the count understating a
+    fully successful insert rather than reporting a partial failure, which is
+    exactly why the number is dangerous — nothing else anywhere looks wrong.
+
+    Act two hands that same page size to `_insert_batch`, the only route from an
+    insert to a count in bronze. Delete the invariant from it and this test fails:
+    the call returns 1 for a batch of 5, and the stage goes on to report four rows
+    already present that it had in fact just written.
+    """
+    rows = _page_probe_batch(["10.00", "20.00", "30.00", "40.00", "50.00"])
+
+    with conn.cursor() as cur:
+        execute_values(
+            cur, bronze._INSERT, rows, template=bronze._INSERT_TEMPLATE, page_size=2
+        )
+        reported = cur.rowcount
+    landed = _probe_rows_present(conn)
+    conn.rollback()
+
+    assert landed == 5, "all five rows were written"
+    assert reported == 1, (
+        "rowcount reported the final page (5 rows in pages of 2, 2, 1) rather than "
+        "the batch — the silently wrong insert count the invariant exists to stop"
+    )
+
+    with conn.cursor() as cur, pytest.raises(AssertionError) as refused:
+        bronze._insert_batch(cur, rows, page_size=2)
+
+    message = str(refused.value)
+    assert "rows_inserted" in message, "the failure has to name what it corrupts"
+    assert "RETURNING" in message, "and the remedy, for whoever genuinely needs paging"
+
+    # Refused before anything is sent: the guard costs one comparison, and a batch
+    # it rejects leaves nothing behind to roll back.
+    assert _probe_rows_present(conn) == 0
+
+
+@pytest.mark.integration
+def test_a_page_larger_than_the_batch_is_still_one_statement_and_still_counted(conn):
+    """`>=`, not `==`.
+
+    A page with room to spare is still one page, so `page_size=10_000` for a batch
+    of three is safe and must not be rejected. Writing the check as an equality
+    would pass this file's own call site and still teach the next reader the wrong
+    rule about why rowcount can be trusted.
+    """
+    rows = _page_probe_batch(["10.00", "20.00", "30.00"])
+    with conn.cursor() as cur:
+        assert bronze._insert_batch(cur, rows, page_size=10_000) == 3
+    conn.rollback()
+
+
+@pytest.mark.integration
+def test_the_rejected_returning_alternative_counts_correctly_at_any_page_size(conn):
+    """Why `RETURNING` was a real option and not a straw man.
+
+    `fetch=True` concatenates the pages' results, so the returned list is the
+    whole batch even when `rowcount` is one page of it. Both numbers come off the
+    same cursor here, which is the clearest statement of the difference: 5 and 1.
+    `_insert_batch` keeps the cheaper number and asserts the condition that makes
+    it true; if that condition ever has to go, this test is the evidence that the
+    replacement works.
+    """
+    rows = _page_probe_batch(["10.00", "20.00", "30.00", "40.00", "50.00"])
+    with conn.cursor() as cur:
+        returned = execute_values(
+            cur,
+            bronze._INSERT + " RETURNING 1",
+            rows,
+            template=bronze._INSERT_TEMPLATE,
+            page_size=2,
+            fetch=True,
+        )
+        reported = cur.rowcount
+    conn.rollback()
+
+    assert len(returned) == 5, "fetch=True concatenates every page"
+    assert reported == 1, "while rowcount, on the same cursor, holds only the last"
+
+
+@pytest.mark.integration
+def test_only_the_do_update_form_of_returning_mixes_inserts_with_corrections(conn):
+    """P1's objection to `RETURNING`, and the fact that it does not transfer.
+
+    The review's sketch used `DO UPDATE ... RETURNING`, whose result set carries
+    both the rows it inserted and the rows it found changed — 2 for a redelivery
+    holding one new row and one correction, which is why P1 called it destructive
+    to the insert count. `DO NOTHING ... RETURNING` returns only the row it wrote.
+    So the objection is to that form, not to RETURNING; `_insert_batch`'s docstring
+    has to argue the choice on other grounds, and this is what keeps it honest.
+    """
+    first = _page_probe_batch(["10.00", "20.00", "30.00"])
+    # Row 2 corrected, row 4 genuinely new. Rows 1 and 3 arrive unchanged.
+    again = _page_probe_batch(["10.00", "99999.99", "30.00", "40.00"])
+
+    with conn.cursor() as cur:
+        execute_values(
+            cur, bronze._INSERT, first, template=bronze._INSERT_TEMPLATE, page_size=3
+        )
+        do_nothing = execute_values(
+            cur,
+            bronze._INSERT + " RETURNING 1",
+            again,
+            template=bronze._INSERT_TEMPLATE,
+            page_size=len(again),
+            fetch=True,
+        )
+    conn.rollback()
+
+    with conn.cursor() as cur:
+        execute_values(
+            cur, bronze._INSERT, first, template=bronze._INSERT_TEMPLATE, page_size=3
+        )
+        do_update = execute_values(
+            cur,
+            _DO_UPDATE_SKETCH,
+            again,
+            template=bronze._INSERT_TEMPLATE,
+            page_size=len(again),
+            fetch=True,
+        )
+    conn.rollback()
+
+    assert len(do_nothing) == 1, "only the row actually written"
+    assert len(do_update) == 2, "the new row and the corrected one, indistinguishable"
 
 
 # --------------------------------------------------------------------------- #

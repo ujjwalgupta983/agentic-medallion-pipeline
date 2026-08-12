@@ -37,6 +37,10 @@ party confirmed it".
 | P11 | Two small time bombs | **PARTIAL** — the `page_size` invariant is documented, not tested; the epoch boundary is untested |
 | P12 | No linter, formatter, or type checker | **PARTIAL** — `ruff` and `mypy` configured and clean; nothing runs them automatically |
 
+The three rows above that say OPEN or PARTIAL were the input to a **second pass**,
+recorded in its own section below rather than by editing this table. The same rule
+applies to it as to the first: nothing here is rewritten once the code catches up.
+
 Measured after the pass, on the same machine:
 
 ```
@@ -51,6 +55,122 @@ make eval                               → baseline 96.8% (30 of 31), coverage 
 The suite grew from 482 to 556 (+74) and the unit-only subset from 363 to 423
 (+60): the new tests are P1's redelivery cases, P3's lineage chain, P5's
 truncation diagnosis, P6's transaction assertion, and the eval harness's own.
+
+---
+
+## Status, after the second pass
+
+The second pass took the OPEN and PARTIAL rows above, plus the four "good to have"
+items that were still 🔴 or 🟡, and was run as eight independent workers against a
+strict split of file ownership. What follows is written to the same rule as
+everything else here: the first pass's findings and statuses are untouched, and
+where this pass contradicts an earlier claim the contradiction is stated rather
+than smoothed over.
+
+| | Finding | After pass 1 | After pass 2 |
+|---|---|---|---|
+| P8 | Comments hard-code measurements | OPEN | **FIXED** — `tests/test_profile_expectations.py`, 18 tests, and it caught four comments that were already wrong |
+| P9 | 47% of the bronze payload is column names | OPEN | **STILL OPEN, deliberately** — a scale wall with a written flip condition at ~10M rows |
+| P10 | Silver reads the whole table into memory | OPEN | **STILL OPEN, deliberately** — same reason |
+| P11 | Two small time bombs | PARTIAL | **FIXED** — `bronze._insert_batch` refuses a tuned `page_size`; the epoch window is pinned from both sides |
+| P12 | No linter, formatter, or type checker | PARTIAL | **FIXED** — `make lint` plus a third CI job; the formatter is deliberately *not* enforced, and that is now argued rather than omitted |
+
+And the ledger's remaining gaps:
+
+| # | Item | After pass 1 | After pass 2 |
+|---|---|---|---|
+| 2 | Metadata auto-tagging at landing | 🔴 | 🟢 **Closed** — a `column_tags` stage derives tags from the value-shape histogram |
+| 3 | Cross-source reconciliation + dimensional model | 🔴 | 🟢 **Closed for the half that can be** — `docs/dimensional-model.md`; reconciliation is still refused on one source, on purpose |
+| 5 | Human-in-the-loop approval gates | 🟡 | 🟢 **Closed** — `transform.CONFIDENCE_FLOOR`, with a countersignature that survives regeneration |
+| 7 | Observability + SLA | 🟡 | 🟢 **Closed** — per-flag counts per run with a declared drift threshold, `gold.pipeline_health`, and `public.agent_runs` |
+
+Measured after the second pass, on the same machine:
+
+```
+uv run pytest -q -m "not integration"   → 490 passed, 202 deselected in 9.53s
+uv run pytest -q                        → 692 passed in 42.51s
+make lint                               → ruff clean; mypy clean over 35 source files
+make run (steady state, 5 runs)         → bronze 0.42s  column_tags 0.47s  silver 0.81s
+                                           gold 0.03s  total 1.75s (medians; totals 1.70–1.81)
+make eval                               → accuracy 96.8% (30 of 31), coverage 100.0%,
+                                           format compliance 100.0%, 0 enum violations
+make agent-cost                         → 5,778 in + 2,118 out over 2 billable runs, 103.8s
+```
+
+The suite grew from 556 to 692 (+136) and the unit-only subset from 423 to 490 (+67).
+The new tests are P8's 18 pinned measurements, P11's page-size and epoch cases, the
+confidence gate and its countersignatures, the column tagger, the flag-drift alarm and
+the health view, and the agent-cost loader.
+
+One number in the pass-1 block above is worth re-reading against this one: `make run`
+went from 1.33s to 1.75s, and 0.47s of that is the new `column_tags` stage — 27% of the
+pipeline, second only to silver. That is a real cost for a feature nothing downstream
+consumes yet, and it is recorded here rather than in a footnote because the flip
+condition matters: if the tags are still unconsumed when a second delivery arrives, the
+stage should move behind a flag rather than run on every load.
+
+### What this pass got wrong in the review itself
+
+Four claims in the sections below turned out to be false or stale when someone
+checked them instead of quoting them. They are listed here rather than corrected
+in place, because the point of this document is to be a record.
+
+1. **P11's `RETURNING` reasoning was wrong, and P1's was the source.** P1 argues
+   against `RETURNING` on the grounds that it "would mix inserted with conflicting
+   rows, corrupting the insert count". Measured: that is true only of the
+   `DO UPDATE` form P1 itself sketched. `DO NOTHING ... RETURNING` returns exactly
+   the rows written — 1 on a redelivery carrying 1 new row and 1 correction, where
+   `DO UPDATE ... RETURNING` returns 2. `RETURNING` is also *not* slower: median
+   0.289s against `rowcount`'s 0.319s over 7 paired full loads. Both stated reasons
+   to reject it were therefore dead, and the invariant was chosen on a different
+   and better argument — that it keeps the guarantee in a file that states and
+   tests it, rather than in psycopg2's undocumented page accumulation.
+
+2. **P8 undercounted itself.** The finding says "roughly forty" comments cite a
+   number from this one delivery, and predicts they will age. Three were *already
+   wrong* at the time the finding was written, and a fourth claimed a fix that did
+   not exist. See "Comments that were already lying" below.
+
+3. **`MISLANDED` does not exist in the data.** The dimensional sketch under
+   ledger item #3 lists `dim_category` as "11 canonical + UNKNOWN/TEST/MISLANDED".
+   `MISLANDED` is declared in `categories.CANONICAL` and **zero raw values map to
+   it** — `cold` resolves to `HVAC`, `pipe burst` to `PLUMBING`. The sketch also
+   omits `MISSING`, which gold introduces. Measured membership is 14.
+
+4. **"5 levels from 22 spellings" is loose.** 22 is the distinct raw *value* count.
+   19 are spellings, folding through 11 `PRIORITY_MAP` keys; the other 3 are junk.
+
+### Comments that were already lying
+
+P8's fix was supposed to stop comments from aging. It found four that had already
+gone bad, which is a stronger result than the finding predicted and a worse one for
+the codebase.
+
+| Where | Claimed | Measured |
+|---|---|---|
+| `profile.py`, above `MAX_TRACKED_DISTINCT` | "5,000 is far above every column (the widest is `description` at ~9,700)" | Self-contradictory, and both halves false. **Three columns saturate** — `ticket_id`, `created_at`, `cost` all report `distinct = 5000` as a lower bound. `description` tracks 1,733 and is fourth-widest. |
+| `profile.py`, above `SENTINELS` | "`cost` is 0% NULL and 36.2% missing" | 0% NULL holds. 36.2% is neither figure: the profiler measures **35.3%**, silver's stricter reading **37.2%**. |
+| `transform.py`, above `_NON_TEST_AUTOMATION` | "those 12 tickets have real costs and real SLAs"; "the 22 rows whose ticket_id is 'N/A'/'NULL'/'' are real tickets" | True of the *rule*, read as the *outcome*. Only **6 of 12** automation rows and **7 of 22** broken-id rows reach gold as business rows. |
+| `categories.py`, above `DRY_RUN_FILE` | the dry-run overwrite was closed "before this file grew a default output path and the guard below" | **There was no guard, and the default was never reached.** `agents/run.py` called `write_seed` with no path, so `path or SEED_FILE` selected the reviewed seed on every `make agents-dry`. |
+
+The last of those is the worst kind of comment in this repository: it is not a
+number that drifted, it is a claim that a hazard had been handled. It would have
+stopped the next reader from checking, and it was wrong for as long as it existed.
+The bug it concealed needed no network call, raised nothing, exited 0, and printed
+the path it had just overwritten. `make agents-dry` — whose entire promise is "no
+key, no network, no harm" — replaced 70 reviewed rows with 39, discarding the 30
+the model decided, the 1 a human overrode, and every countersignature the new
+confidence gate depends on.
+
+### Why P9 and P10 are still open on purpose
+
+Both are real, both are measured, and neither was touched. They are the two hard
+walls at 10M rows, and this file argues at length that deferring them is correct at
+10,280 — with flip conditions written down. Building them now would spend the
+pass's time contradicting the repository's own strongest asset, which is that its
+tradeoffs are argued rather than assumed. The same reasoning keeps all five
+Optimizations unbuilt. What would change the answer is a second delivery, not
+another pass over this one.
 
 ---
 
@@ -454,6 +574,28 @@ then ships two that earn nothing undercuts its own strongest code-quality argume
 > is `test_the_default_limit_clears_the_longest_output_either_agent_asks_for`, which
 > pins the *consequence* (`DEFAULT_MAX_TOKENS >= 2 * 1348`) while leaving the 1,348
 > as a comment nothing rechecks.
+>
+> **Second pass: FIXED, and the finding understated the problem.**
+> `tests/test_profile_expectations.py` asserts 18 load-bearing measurements against
+> the live table — the swap thresholds and the gap that makes 28 arbitrary rather
+> than tuned, the three SLA sentinels and both means, priority's 22-against-71
+> cardinality argument, the 37 note templates that license four regexes instead of a
+> second agent, the 823/3,204/4,678 rule-order split, the bounded-counter cap, the
+> token headroom, and the dry-run counterfactual. Thirteen comments now point at it
+> for the number while keeping the reasoning.
+>
+> What the finding got wrong was the tense. It predicted these comments *would*
+> become "confidently wrong documentation"; four already were, one of them claiming
+> a hazard had been guarded when it had not. See "Comments that were already lying"
+> above.
+>
+> Deliberately not pinned, and the reasons are in the module docstring: numbers
+> already asserted elsewhere (duplicating them creates two places to update and a
+> second chance to be wrong); wall-clock measurements, which would test CI noise;
+> self-referential test counts; and `schema.sql`'s `idx_scan = 0 ... 143,942 scans`,
+> which can never be re-measured because the counters are per-database and the two
+> indexes are gone. Selectivity was the point — ten good pointers beat forty
+> mechanical ones.
 
 Comment and docstring density is 27% (1,360 of 4,963 lines). That is a defensible choice
 here — the reasoning *is* the deliverable for this assignment — but roughly forty of those
@@ -524,6 +666,35 @@ README's scale section should name this as the first thing that breaks, because 
 > len(batch)` — but nothing asserts it, so tuning the page size for throughput still
 > silently breaks the insert count. A comment is a warning to whoever reads it; this
 > finding asked for a test, which catches whoever does not.
+>
+> **Second pass: FIXED, both halves — and this finding's own reasoning was wrong.**
+>
+> The insert moved into `bronze._insert_batch`, the only route in the module from an
+> insert to a count, which refuses `page_size < len(batch)` with an `AssertionError`
+> naming both the corrupted count and the remedy. The test demonstrates the hazard
+> before asserting the refusal: 5 rows at `page_size=2` land **all five** and report
+> `rowcount == 1`, so the count understates a *fully successful* insert rather than a
+> partial failure, which is exactly what makes it dangerous. Verified by removing the
+> guard and watching the test fail.
+>
+> The correction: this finding offered "either assert the invariant or use
+> `RETURNING`", and P1 had already ruled `RETURNING` out. Both of P1's grounds fail
+> when measured. Its mixing objection applies only to the `DO UPDATE` form it
+> sketched — `DO NOTHING ... RETURNING` returns 1 row on a redelivery of 1 new row
+> plus 1 correction, where `DO UPDATE ... RETURNING` returns 2 — and `RETURNING` is
+> not slower, at median 0.289s against 0.319s over 7 paired full loads. The invariant
+> still won, on an argument neither finding made: under `RETURNING` the headline
+> insert count would rest on psycopg2 concatenating `fetchall()` across pages, which
+> its docs imply and never state, so a release that changed it would break the count
+> in the same silent way with nothing left to catch it. Flip condition recorded at
+> the guard: the day a batch cannot travel as one statement — already 1.2 MB at
+> 2,000 rows.
+>
+> The epoch window is pinned from both sides, and the existing comment's stated range
+> was checked and found **correct**, so it was extended rather than fixed. The detail
+> it hid is now explicit: the rule lapses mid-morning on 2033-05-18, not at a year
+> boundary, and an expired epoch degrades *silently* to `created_at_unparsed` rather
+> than raising.
 
 - `_EPOCH_RE = ^1\d{9}$` (`transform.py:107`) stops matching on **2033-05-18**. The
   comment states the range, which is good, but nothing tests the boundary. One test
@@ -559,7 +730,33 @@ README's scale section should name this as the first thing that breaks, because 
 > **Still open:** neither tool runs anywhere automatically. There is no `make lint`
 > target and no lint job in `.github/workflows/ci.yml`, so this is the discipline
 > *and* the configuration without the enforcement — one step short of what this
-> finding asked for. The code is
+> finding asked for.
+>
+> **Second pass: FIXED.** `make lint` runs `ruff check` then `mypy`, fail-fast, and
+> `.github/workflows/ci.yml` gained a third job that runs it — declared first,
+> because it finishes first and GitHub lists checks in declaration order. It is a
+> job rather than a step in `unit` for a reason worth stating: as a step it would sit
+> either before the tests, where one import-order nit buries the verdict on 423 of
+> them, or after, where one test failure buries the lint verdict. Either way one
+> signal is lost per push; a second cache-warm `uv sync` buys both back. That the
+> target actually gates was proved by forcing a non-zero exit, not by observing a
+> green tree.
+>
+> **The formatter is deliberately not enforced, and this is the half worth reading.**
+> `uv run ruff format --diff .` reports 20 of 44 files reformatted, 544 lines added
+> and 330 removed — and it is not an artefact of the new files, since restricting to
+> the Python files that predate this branch gives 8 of 16. The cause:
+> `line-length = 100` is a *ceiling* to `ruff check` but a *target* to `ruff format`,
+> and this code is hand-wrapped nearer 88, so the formatter would spend those 459
+> lines greedily rejoining wraps that exist to keep an argument list legible beside
+> the comment explaining it. Enforcing it would have destroyed exactly the layout
+> `[tool.ruff]`'s own measurement was taken to protect. Flip condition: a second
+> author plus observed drift, and then as one commit that reflows everything and is
+> reviewed as nothing else — never as a check bolted onto a tree it already
+> disagrees with. No rule selection or ignore was weakened to make anything pass;
+> `pyproject.toml` is untouched.
+>
+> The code is
 consistently formatted by hand and type-annotated throughout, which makes this cheap:
 adding `ruff` + `mypy` to `pyproject.toml` and CI is ~10 lines and would likely pass
 close to clean on the first run. Under a "code quality" criterion, having the discipline
@@ -573,15 +770,51 @@ Honest status of all seven, with what it would actually cost to close each gap. 
 **Now** column is the state after the repair pass; the original assessment is left in
 place beside it.
 
-| # | Item | At review | Gap as found | Now |
-|---|---|---|---|---|
-| 1 | **Data lineage** | 🟡 Partial | Row → source line works. Row → *run* does not. | 🟢 **Closed.** `run_id` on bronze metadata and every silver row; the full chain is asserted over all 10,280 rows (P3). |
-| 2 | **Metadata auto-tagging at landing** | 🔴 Missing | `PII_COLUMNS` is a hand-written frozenset inside the *agent*, applied at profiling time, not at landing. | 🔴 **Unchanged.** No `bronze.column_tags`; `grep -rn column_tags sql src` returns nothing. |
-| 3 | **Cross-source reconciliation + dimensional model** | 🔴 Missing | One source, so reconciliation is genuinely N/A — say so rather than fake it. A dimensional recommendation is absent and cheap. | 🔴 **Unchanged.** The sketch below is still the only place it is written down. |
-| 4 | **Agent evaluation harness** | 🔴 Missing | The single biggest gap. Golden set already exists. | 🟢 **Closed, with the caveat under P2** — regression harness first, accuracy harness second, and it says so on every run. |
-| 5 | **Human-in-the-loop approval gates** | 🟢 Mostly present | Under-claimed in the README. Missing one actual *gate*. | 🟡 **Still no gate.** Nothing in `load_category_map` refuses a low-confidence model row. The README now states the existing gates rather than under-claiming them. |
-| 6 | **Incremental + backfill** | 🔴 Broken | Corrected redeliveries silently dropped. | 🟡 **No longer broken, still not built.** A changed redelivery is counted, named and reported (P1); incremental loading is designed in the README and deliberately unbuilt. |
-| 7 | **Observability + SLA** | 🟡 Partial | Counts and status recorded; no deltas, thresholds, or cost tracking. | 🟡 **Marginally better.** `content_changed` is a new counter on every bronze run and `run_id` makes per-run attribution possible. Still no deltas, no thresholds, no `agent_runs` table, no `gold.pipeline_health`. |
+| # | Item | At review | Gap as found | After pass 1 | After pass 2 |
+|---|---|---|---|---|---|
+| 1 | **Data lineage** | 🟡 Partial | Row → source line works. Row → *run* does not. | 🟢 **Closed.** `run_id` on bronze metadata and every silver row; the full chain is asserted over all 10,280 rows (P3). | 🟢 Unchanged, and extended: `bronze.column_tags.run_id` joins the same way. |
+| 2 | **Metadata auto-tagging at landing** | 🔴 Missing | `PII_COLUMNS` is a hand-written frozenset inside the *agent*, applied at profiling time, not at landing. | 🔴 **Unchanged.** No `bronze.column_tags`; `grep -rn column_tags sql src` returns nothing. | 🟢 **Closed, with a stated partial result** — see below. |
+| 3 | **Cross-source reconciliation + dimensional model** | 🔴 Missing | One source, so reconciliation is genuinely N/A — say so rather than fake it. A dimensional recommendation is absent and cheap. | 🔴 **Unchanged.** The sketch below is still the only place it is written down. | 🟢 **Closed for the half that can be.** `docs/dimensional-model.md`. Reconciliation is still refused, on purpose, and the document specifies what would be built the day a second source arrives. |
+| 4 | **Agent evaluation harness** | 🔴 Missing | The single biggest gap. Golden set already exists. | 🟢 **Closed, with the caveat under P2** — regression harness first, accuracy harness second, and it says so on every run. | 🟢 Unchanged. The caveat still stands and still needs 70 independent labels. |
+| 5 | **Human-in-the-loop approval gates** | 🟢 Mostly present | Under-claimed in the README. Missing one actual *gate*. | 🟡 **Still no gate.** Nothing in `load_category_map` refuses a low-confidence model row. The README now states the existing gates rather than under-claiming them. | 🟢 **Closed** — `transform.CONFIDENCE_FLOOR`, fail-closed, with a countersignature that survives `make agents`. See below for the tension it carries. |
+| 6 | **Incremental + backfill** | 🔴 Broken | Corrected redeliveries silently dropped. | 🟡 **No longer broken, still not built.** A changed redelivery is counted, named and reported (P1); incremental loading is designed in the README and deliberately unbuilt. | 🟡 Unchanged, deliberately. Still designed, still unbuilt. |
+| 7 | **Observability + SLA** | 🟡 Partial | Counts and status recorded; no deltas, thresholds, or cost tracking. | 🟡 **Marginally better.** `content_changed` is a new counter on every bronze run and `run_id` makes per-run attribution possible. Still no deltas, no thresholds, no `agent_runs` table, no `gold.pipeline_health`. | 🟢 **Closed, all three bullets.** `public.pipeline_run_flags` holds per-flag counts per run with a declared `FLAG_DRIFT_THRESHOLD`; `gold.pipeline_health` is the dashboard; `public.agent_runs` answers what the agents cost. |
+
+### #2, #5 and #7 as delivered — the parts worth knowing
+
+**#2 auto-tagging is closed with an honest partial result.** `bronze.column_tags` is written
+by its own pipeline stage from the value-shape histogram, keyed `(source_file, column_name)`
+so a second delivery adds evidence rather than overwriting it, with `tagged_by ∈ {shape_rule,
+model, human}` and an upsert that refuses to revert a `human` row. Measured against the
+hand-written `PII_COLUMNS`: **11 of 13 columns agree**, and the two that do not are the
+interesting result. `building` is over-tagged, because `'Main Office'` and `'Alex Garcia'`
+are both the shape `'Aaaa Aa*5'` — one string, one place, one person. `assigned_to`
+*abstains* (`mixed` → NULL, not FALSE), and the hand-written list is right about it:
+`'Joe (in-house)'` is 1 of 7 labels on 997 rows, and **PII there is a minority-value property
+while a dominance rule is a majority statistic**. Raising the threshold to 0.60 would fix
+`building` on this file and was deliberately not done, because that fits a number to one
+column of one delivery. A cardinality gate does not separate them either — measured,
+`submitted_by` has 37 distinct values and `building` 21. The rule is a floor no new column
+falls through, not a replacement for the declared list, which is why `tagged_by` exists.
+
+**#5's gate carries a tension that this document created.** The finding asked for a
+confidence floor. P2's eval harness then measured that **confidence does not predict
+correctness here** — sub-0.9 answers were 4/4 correct, and the single error arrived at 1.00.
+A naive floor would therefore withhold four *correct* mappings covering 517 tickets and move
+`category_unmapped` from 5 to 522. The resolution: the floor is real enforcement and decides
+*who has to look*, not what the mapping is; the four sub-floor rows are countersigned citing
+that measurement; and the pipeline's output is provably unchanged. The flip condition is
+named in the code — re-measure on a second file or on independent labels, and either the
+floor earns the right to withhold outright or it should be deleted.
+
+**#7's threshold is a statement about the input, not about noise.** Measured: two consecutive
+runs over the same source give `differing = 0, compared = 11`. The run-over-run noise floor is
+exactly zero, so `FLAG_DRIFT_THRESHOLD = 0.20` is not absorbing jitter — it is declaring how
+much the *input* may change before somebody looks. It compares shares rather than counts,
+because bronze is append-only and a second file would otherwise fire all eleven flags to
+announce that more data arrived. It warns and never fails: the grain gate fails the build
+because bronze ≠ silver has no legitimate reading, whereas a 25% move in `cost_invalid` looks
+identical whether the source changed its sentinel or the transform regressed.
 
 Detail on the four worth expanding:
 
@@ -707,9 +940,9 @@ In this order, because this ordering maximises what a reviewer sees:
 | 4 | CI (P4) | 20 min | 482 tests that never run are 482 tests nobody trusts. | ✅ |
 | 5 | `run_id` on rows (P3) | 20 min | Closes lineage end to end; one column. | ✅ |
 | 6 | Dead deps + `finish_reason` (P5, P7) | 15 min | Cheapest credibility per minute in the whole list. | ✅ |
-| 7 | Dimensional model doc (#3) | 45 min | Reframes the classification agent as a conformed dimension. | ✗ |
-| 8 | `gold.pipeline_health` (#7) | 45 min | Makes the run log a dashboard. | ✗ |
-| 9 | HITL confidence gate (#5) | 10 min | Turns an existing convention into enforcement. | ✗ |
+| 7 | Dimensional model doc (#3) | 45 min | Reframes the classification agent as a conformed dimension. | ✅ pass 2 |
+| 8 | `gold.pipeline_health` (#7) | 45 min | Makes the run log a dashboard. | ✅ pass 2 |
+| 9 | HITL confidence gate (#5) | 10 min | Turns an existing convention into enforcement. | ✅ pass 2 |
 
 That is ~3.9 hours and it closes every 🔴 in the ledger except cross-source reconciliation,
 which cannot honestly be closed with one input file.
@@ -719,6 +952,20 @@ that did not land are the three that produce *documentation and policy* rather t
 mechanism, which is a defensible ordering — but it means the ledger still shows two 🔴 and
 two 🟡, and the HITL gate in particular remains a convention that nothing enforces. Row 4's
 "482 tests" is now 556.
+
+**And in the second pass, 7, 8 and 9 landed too**, along with P8, P11, P12's enforcement
+half, and ledger item #2. Rows 7–9 are ✅. Row 4's count is now **692** (490 without a
+database). What is left is exactly two findings, P9 and P10, both scale walls held open on
+purpose with written flip conditions, plus the five Optimizations for the same reason — and
+the eval harness's own caveat, which needs 70 independently produced labels rather than
+another pass over this code.
+
+The ordering claim above also turned out to be wrong in an interesting way. Rows 7–9 were
+ranked last because they "produce documentation and policy rather than mechanism". Writing
+the documentation produced mechanism anyway: the dimensional model surfaced that
+`dim_category` is already a Type 1 dimension by accident, and the HITL "policy" item turned
+into a fail-closed gate plus a countersignature that survives regeneration. Deprioritising
+the writing deprioritised the finding it would have produced.
 
 ---
 

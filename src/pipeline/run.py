@@ -1,4 +1,4 @@
-"""The single entrypoint: `python -m pipeline.run` — bronze -> silver -> gold.
+"""The entrypoint: `python -m pipeline.run` — bronze -> column_tags -> silver -> gold.
 
     make run                                      the whole pipeline
     uv run python -m pipeline.run --stage silver  one stage on its own
@@ -7,15 +7,22 @@
 screen, and every line in it is either a stage or a gate. Anything that needed
 more explanation than a sentence lives in the module it belongs to.
 
+column_tags sits between landing and silver because it describes WHAT ARRIVED:
+it reads bronze's JSONB and writes one tag per column per delivery, so a column
+that drifted in is classified before anything downstream decides whether to
+project it. It is a pipeline stage and not an agent — it infers from value
+shapes (pipeline.shapes) with no model and no network, which is what lets it run
+here at all.
+
 NO NETWORK. NO API KEY. NOT EVER.
-This module imports pipeline.bronze, pipeline.silver, pipeline.gold and nothing
-else from the package — in particular it never imports pipeline.agents. The
-classification agent is a separate program (`make agents`) whose output is a
-committed CSV, seeds/category_map.csv, which the silver transform reads off disk
-like any other seed. That separation is the reason this pipeline runs on a laptop
-with no credentials, in CI, and on a plane. An LLM call inside the nightly load
-would make every run non-deterministic, un-replayable and rate-limitable, and
-would make an outage at a vendor an outage in the warehouse.
+This module imports pipeline.bronze, pipeline.column_tags, pipeline.silver and
+pipeline.gold, and nothing else from the package — in particular it never imports
+pipeline.agents. The classification agent is a separate program (`make agents`)
+whose output is a committed CSV, seeds/category_map.csv, which the silver
+transform reads off disk like any other seed. That separation is the reason this
+pipeline runs on a laptop with no credentials, in CI, and on a plane. An LLM call
+inside the nightly load would make every run non-deterministic, un-replayable and
+rate-limitable, and would make an outage at a vendor an outage in the warehouse.
 tests/test_run.py asserts the import graph, because a docstring is not a
 constraint.
 
@@ -44,11 +51,11 @@ from dataclasses import dataclass, field
 
 from psycopg2.extensions import connection as Connection
 
-from pipeline import bronze, db, gold, silver
+from pipeline import bronze, column_tags, db, gold, silver
 
 log = logging.getLogger("pipeline.run")
 
-STAGES: tuple[str, ...] = ("bronze", "silver", "gold")
+STAGES: tuple[str, ...] = ("bronze", "column_tags", "silver", "gold")
 
 
 class GrainViolation(RuntimeError):
@@ -99,11 +106,13 @@ class PipelineReport:
         """The summary table. Printed to stdout, so it survives log redirection."""
         rule = "=" * 78
         lines = [rule, "  PIPELINE SUMMARY", rule]
-        lines.append(f"  {'stage':<8}{'status':<10}{'rows in':>10}{'rows out':>11}{'seconds':>9}")
+        # 13, not 8: 'column_tags' is 11 characters and a name that overflows its
+        # column pushes every number on that row out of alignment with the header.
+        lines.append(f"  {'stage':<13}{'status':<10}{'rows in':>10}{'rows out':>11}{'seconds':>9}")
         lines.append("  " + "-" * 76)
         for s in sorted(self.stages, key=lambda s: STAGES.index(s.name)):
             lines.append(
-                f"  {s.name:<8}{s.status:<10}"
+                f"  {s.name:<13}{s.status:<10}"
                 f"{_n(s.rows_in):>10}{_n(s.rows_out):>11}{s.seconds:>9.2f}"
             )
             if s.detail:
@@ -142,18 +151,33 @@ def _bronze(conn: Connection) -> tuple[int, int, str]:
     )
 
 
+def _column_tags(conn: Connection) -> tuple[int, int, str]:
+    """Describe what landed. Re-running rewrites only the tags that changed."""
+    result = column_tags.tag(conn)
+    return result.rows_scanned, result.rows_out, result.detail
+
+
 def _silver(conn: Connection) -> tuple[int, int, str]:
     """Rebuild silver from bronze. TRUNCATE + INSERT in one transaction."""
     result = silver.load(conn)
+    # The drift verdict rides on the summary line, not only in the log. It is the
+    # one number here that describes a CHANGE rather than a state, so it is the
+    # one a reader of a single run has no other way to see — and the log is a
+    # stream somebody has to have been watching.
     return (
         result.rows_in,
         result.rows_out,
-        f"flagged={result.flagged_rows} clean={result.clean_rows}",
+        f"flagged={result.flagged_rows} clean={result.clean_rows} {result.drift_verdict}",
     )
 
 
 def _gold(conn: Connection) -> tuple[int, int, str]:
-    """Apply the three view definitions and verify their coverage."""
+    """Apply the four view definitions and verify the three business ones cover.
+
+    Four views, three denominators: `gold.pipeline_health` reads
+    `public.pipeline_runs` rather than the tickets, so it has no coverage against
+    the silver population and is deliberately absent from `gold.GOLD_VIEWS`.
+    """
     result = gold.build(conn)
     return result.rows_in, result.rows_out, result.detail
 
@@ -186,7 +210,7 @@ def check_grain(conn: Connection) -> str:
 
 
 def run_pipeline(conn: Connection, stages: Sequence[str] = STAGES) -> PipelineReport:
-    """bronze -> silver -> gold. This function is the pipeline; read it as one."""
+    """bronze -> column_tags -> silver -> gold. This IS the pipeline; read it as one."""
     wanted = tuple(s for s in STAGES if s in set(stages))
     report = PipelineReport(requested=wanted)
 
@@ -194,6 +218,9 @@ def run_pipeline(conn: Connection, stages: Sequence[str] = STAGES) -> PipelineRe
     try:
         if "bronze" in wanted:
             _timed(report, "bronze", _bronze, conn)
+
+        if "column_tags" in wanted:
+            _timed(report, "column_tags", _column_tags, conn)
 
         if "silver" in wanted:
             _timed(report, "silver", _silver, conn)
@@ -245,12 +272,12 @@ def _timed(
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="python -m pipeline.run",
-        description="Run the medallion pipeline: bronze -> silver -> gold.",
+        description="Run the medallion pipeline: bronze -> column_tags -> silver -> gold.",
     )
     parser.add_argument(
         "--stage",
         choices=STAGES,
-        help="run exactly one stage instead of all three",
+        help="run exactly one stage instead of the whole pipeline",
     )
     parser.add_argument(
         "--log-level",

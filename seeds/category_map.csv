@@ -1,71 +1,71 @@
-raw_value,canonical,decided_by,tickets,confidence,reason
-???,UNKNOWN,model,3,0.50,Unclear/Missing data
-A/C,HVAC,model,109,1.00,Acronym for Air Conditioning
-AC,HVAC,model,117,1.00,Acronym for Air Conditioning
-Access Control,ACCESS_CONTROL,code,176,1.00,identity match on the canonical name
-Badge/Access,ACCESS_CONTROL,code,172,1.00,identity match on the canonical name
-CLEANING,CLEANING,code,170,1.00,identity match on the canonical name
-Cleaning,CLEANING,code,149,1.00,identity match on the canonical name
-Climate Control,HVAC,model,133,1.00,Relates to temperature control
-Connectivity,IT_NETWORK,model,154,1.00,Relates to IT connectivity
-DELETE ME,TEST,human,5,1.00,"HUMAN OVERRIDE: model said UNKNOWN. 'DELETE ME' is leaked test data, not a missing-data marker -- and the model itself classified 'test' and 'asdf' as TEST, so this is inconsistent with its own reasoning."
-ELECTRICAL,ELECTRICAL,code,138,1.00,identity match on the canonical name
-ELEVATOR,ELEVATOR,code,167,1.00,identity match on the canonical name
-Elec,ELECTRICAL,code,145,1.00,identity match on the canonical name
-Electrical,ELECTRICAL,code,130,1.00,identity match on the canonical name
-Electrical Systems,ELECTRICAL,code,155,1.00,identity match on the canonical name
-Elevator,ELEVATOR,code,151,1.00,identity match on the canonical name
-Exterminator,PEST,model,276,1.00,Refers to pest control services
-Fire Alarm,FIRE_SAFETY,code,183,1.00,identity match on the canonical name
-Fire Safety,FIRE_SAFETY,code,217,1.00,identity match on the canonical name
-Fire/Safety,FIRE_SAFETY,code,192,1.00,identity match on the canonical name
-General,GENERAL,code,150,1.00,identity match on the canonical name
-General Maintenance,GENERAL,code,171,1.00,identity match on the canonical name
-HVAC,HVAC,code,108,1.00,identity match on the canonical name
-HVAC System,HVAC,code,109,1.00,identity match on the canonical name
-Heating/Cooling,HVAC,model,119,1.00,Relates to HVAC
-Housekeeping,CLEANING,model,187,1.00,Housekeeping is a janitorial service
-IT,IT_NETWORK,model,148,1.00,Information Technology
-IT Support,IT_NETWORK,model,135,1.00,Information Technology support
-IT/Network,IT_NETWORK,code,153,1.00,identity match on the canonical name
-Janitorial,CLEANING,model,162,1.00,Relates to cleaning services
-Lift,ELEVATOR,model,163,1.00,Synonym for elevator
-Maintenance,GENERAL,model,172,0.50,Too vague to specify a sub-category
-Misc,GENERAL,model,176,0.80,"Generic term, likely general maintenance"
-NULL,UNKNOWN,model,4,1.00,Missing data marker
-Network,IT_NETWORK,code,155,1.00,identity match on the canonical name
-Other,GENERAL,model,166,0.50,Too vague to specify a sub-category
-PLUMBING,PLUMBING,code,190,1.00,identity match on the canonical name
-Pest,PEST,code,278,1.00,identity match on the canonical name
-Pest Control,PEST,code,249,1.00,identity match on the canonical name
-Plumbing,PLUMBING,code,165,1.00,identity match on the canonical name
-Plumbing Issue,PLUMBING,code,202,1.00,identity match on the canonical name
-Power,ELECTRICAL,model,145,1.00,Relates to electrical power
-SECURITY,SECURITY,code,200,1.00,identity match on the canonical name
-Security,SECURITY,code,157,1.00,identity match on the canonical name
-Security Systems,SECURITY,code,157,1.00,identity match on the canonical name
-Sprinkler,FIRE_SAFETY,model,213,1.00,Sprinklers are fire safety equipment
-Vertical Transport,ELEVATOR,model,163,0.90,Refers to lifts and elevators
-Water/Plumbing,PLUMBING,code,172,1.00,identity match on the canonical name
-WiFi,IT_NETWORK,model,143,1.00,Relates to network connectivity
-air conditioning,HVAC,model,122,1.00,Relates to HVAC
-asdf,TEST,model,4,1.00,Nonsense string typical of test data
-cleaning,CLEANING,code,167,1.00,identity match on the canonical name
-cold,HVAC,model,2,0.90,Refers to temperature/climate
-electrical,ELECTRICAL,code,162,1.00,identity match on the canonical name
-elevator,ELEVATOR,code,150,1.00,identity match on the canonical name
-elevator/escalator,ELEVATOR,code,164,1.00,identity match on the canonical name
-fire safety,FIRE_SAFETY,code,212,1.00,identity match on the canonical name
-general maintenance,GENERAL,code,171,1.00,identity match on the canonical name
-heating cooling,HVAC,model,106,1.00,Relates to HVAC
-hvac,HVAC,code,122,1.00,identity match on the canonical name
-janitorial,CLEANING,model,172,1.00,Relates to cleaning services
-network,IT_NETWORK,code,148,1.00,identity match on the canonical name
-pest control,PEST,code,256,1.00,identity match on the canonical name
-pipe burst,PLUMBING,model,1,1.00,Relates to water pipes/plumbing
-plumbing,PLUMBING,code,157,1.00,identity match on the canonical name
-power issue,ELECTRICAL,model,143,1.00,Relates to electrical issues
-security,SECURITY,code,179,1.00,identity match on the canonical name
-test,TEST,model,4,1.00,Explicitly stated as test data
-unknown,UNKNOWN,model,6,1.00,Explicitly stated as unknown
-water issue,PLUMBING,model,173,1.00,Relates to water/plumbing
+raw_value,canonical,decided_by,tickets,confidence,reason,countersigned_by,countersign_reason
+???,UNKNOWN,model,3,0.50,Unclear/Missing data,ujjwal.gupta,"Read by hand, not judged on the number: make eval scored the sub-0.9 answers 4/4 correct and the 0.9-and-above 26/27, with the single error arriving at confidence 1.00 (agent_output/eval_offline.json), so confidence is not a review filter on this set. '???' is a missing-value marker rather than a category, and UNKNOWN is the escape hatch that exists for exactly that; the 0.50 records that the value is empty, not that the mapping is doubtful."
+A/C,HVAC,model,109,1.00,Acronym for Air Conditioning,,
+AC,HVAC,model,117,1.00,Acronym for Air Conditioning,,
+Access Control,ACCESS_CONTROL,code,176,1.00,identity match on the canonical name,,
+Badge/Access,ACCESS_CONTROL,code,172,1.00,identity match on the canonical name,,
+CLEANING,CLEANING,code,170,1.00,identity match on the canonical name,,
+Cleaning,CLEANING,code,149,1.00,identity match on the canonical name,,
+Climate Control,HVAC,model,133,1.00,Relates to temperature control,,
+Connectivity,IT_NETWORK,model,154,1.00,Relates to IT connectivity,,
+DELETE ME,TEST,human,5,1.00,"HUMAN OVERRIDE: model said UNKNOWN. 'DELETE ME' is leaked test data, not a missing-data marker -- and the model itself classified 'test' and 'asdf' as TEST, so this is inconsistent with its own reasoning.",,
+ELECTRICAL,ELECTRICAL,code,138,1.00,identity match on the canonical name,,
+ELEVATOR,ELEVATOR,code,167,1.00,identity match on the canonical name,,
+Elec,ELECTRICAL,code,145,1.00,identity match on the canonical name,,
+Electrical,ELECTRICAL,code,130,1.00,identity match on the canonical name,,
+Electrical Systems,ELECTRICAL,code,155,1.00,identity match on the canonical name,,
+Elevator,ELEVATOR,code,151,1.00,identity match on the canonical name,,
+Exterminator,PEST,model,276,1.00,Refers to pest control services,,
+Fire Alarm,FIRE_SAFETY,code,183,1.00,identity match on the canonical name,,
+Fire Safety,FIRE_SAFETY,code,217,1.00,identity match on the canonical name,,
+Fire/Safety,FIRE_SAFETY,code,192,1.00,identity match on the canonical name,,
+General,GENERAL,code,150,1.00,identity match on the canonical name,,
+General Maintenance,GENERAL,code,171,1.00,identity match on the canonical name,,
+HVAC,HVAC,code,108,1.00,identity match on the canonical name,,
+HVAC System,HVAC,code,109,1.00,identity match on the canonical name,,
+Heating/Cooling,HVAC,model,119,1.00,Relates to HVAC,,
+Housekeeping,CLEANING,model,187,1.00,Housekeeping is a janitorial service,,
+IT,IT_NETWORK,model,148,1.00,Information Technology,,
+IT Support,IT_NETWORK,model,135,1.00,Information Technology support,,
+IT/Network,IT_NETWORK,code,153,1.00,identity match on the canonical name,,
+Janitorial,CLEANING,model,162,1.00,Relates to cleaning services,,
+Lift,ELEVATOR,model,163,1.00,Synonym for elevator,,
+Maintenance,GENERAL,model,172,0.50,Too vague to specify a sub-category,ujjwal.gupta,"Read by hand, not judged on the number: make eval scored the sub-0.9 answers 4/4 correct and the 0.9-and-above 26/27, with the single error arriving at confidence 1.00 (agent_output/eval_offline.json), so confidence is not a review filter on this set. 'Maintenance' names no trade, so GENERAL is the only honest home for it; the 0.50 records the label's vagueness, which is real, and not doubt about the mapping. Withholding it would send 172 tickets to category_unmapped."
+Misc,GENERAL,model,176,0.80,"Generic term, likely general maintenance",ujjwal.gupta,"Read by hand, not judged on the number: make eval scored the sub-0.9 answers 4/4 correct and the 0.9-and-above 26/27, with the single error arriving at confidence 1.00 (agent_output/eval_offline.json), so confidence is not a review filter on this set. 'Misc' is a catch-all by construction and GENERAL is the catch-all canonical; there is no sub-category to be wrong about. Withholding it would send 176 tickets to category_unmapped."
+NULL,UNKNOWN,model,4,1.00,Missing data marker,,
+Network,IT_NETWORK,code,155,1.00,identity match on the canonical name,,
+Other,GENERAL,model,166,0.50,Too vague to specify a sub-category,ujjwal.gupta,"Read by hand, not judged on the number: make eval scored the sub-0.9 answers 4/4 correct and the 0.9-and-above 26/27, with the single error arriving at confidence 1.00 (agent_output/eval_offline.json), so confidence is not a review filter on this set. 'Other' is the same case as 'Misc' -- a label that declines to say which trade, mapped to the canonical that declines to guess. Withholding it would send 166 tickets to category_unmapped."
+PLUMBING,PLUMBING,code,190,1.00,identity match on the canonical name,,
+Pest,PEST,code,278,1.00,identity match on the canonical name,,
+Pest Control,PEST,code,249,1.00,identity match on the canonical name,,
+Plumbing,PLUMBING,code,165,1.00,identity match on the canonical name,,
+Plumbing Issue,PLUMBING,code,202,1.00,identity match on the canonical name,,
+Power,ELECTRICAL,model,145,1.00,Relates to electrical power,,
+SECURITY,SECURITY,code,200,1.00,identity match on the canonical name,,
+Security,SECURITY,code,157,1.00,identity match on the canonical name,,
+Security Systems,SECURITY,code,157,1.00,identity match on the canonical name,,
+Sprinkler,FIRE_SAFETY,model,213,1.00,Sprinklers are fire safety equipment,,
+Vertical Transport,ELEVATOR,model,163,0.90,Refers to lifts and elevators,,
+Water/Plumbing,PLUMBING,code,172,1.00,identity match on the canonical name,,
+WiFi,IT_NETWORK,model,143,1.00,Relates to network connectivity,,
+air conditioning,HVAC,model,122,1.00,Relates to HVAC,,
+asdf,TEST,model,4,1.00,Nonsense string typical of test data,,
+cleaning,CLEANING,code,167,1.00,identity match on the canonical name,,
+cold,HVAC,model,2,0.90,Refers to temperature/climate,,
+electrical,ELECTRICAL,code,162,1.00,identity match on the canonical name,,
+elevator,ELEVATOR,code,150,1.00,identity match on the canonical name,,
+elevator/escalator,ELEVATOR,code,164,1.00,identity match on the canonical name,,
+fire safety,FIRE_SAFETY,code,212,1.00,identity match on the canonical name,,
+general maintenance,GENERAL,code,171,1.00,identity match on the canonical name,,
+heating cooling,HVAC,model,106,1.00,Relates to HVAC,,
+hvac,HVAC,code,122,1.00,identity match on the canonical name,,
+janitorial,CLEANING,model,172,1.00,Relates to cleaning services,,
+network,IT_NETWORK,code,148,1.00,identity match on the canonical name,,
+pest control,PEST,code,256,1.00,identity match on the canonical name,,
+pipe burst,PLUMBING,model,1,1.00,Relates to water pipes/plumbing,,
+plumbing,PLUMBING,code,157,1.00,identity match on the canonical name,,
+power issue,ELECTRICAL,model,143,1.00,Relates to electrical issues,,
+security,SECURITY,code,179,1.00,identity match on the canonical name,,
+test,TEST,model,4,1.00,Explicitly stated as test data,,
+unknown,UNKNOWN,model,6,1.00,Explicitly stated as unknown,,
+water issue,PLUMBING,model,173,1.00,Relates to water/plumbing,,

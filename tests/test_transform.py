@@ -17,13 +17,14 @@ Three of these tests are load-bearing in a way ordinary assertions are not:
 from __future__ import annotations
 
 import csv
-from datetime import datetime
+import logging
+from datetime import UTC, date, datetime
 
 import pandas as pd
 import pytest
 
 from pipeline import transform as tf
-from pipeline.config import DATA_FILE, EXPECTED_ROWS
+from pipeline.config import DATA_FILE, EXPECTED_ROWS, ROOT
 
 # --------------------------------------------------------------------------- #
 # Fixtures — the real file, transformed once
@@ -133,6 +134,80 @@ def test_epoch_branch_is_narrow():
     assert tf.parse_timestamp("3960") is None  # a ticket number
     assert tf.parse_timestamp("972547768") is None  # 9 digits
     assert tf.parse_timestamp("21726547768") is None  # 11 digits
+
+
+# --------------------------------------------------------------------------- #
+# The epoch window is an EXPIRY DATE, and these pin it from both sides
+#
+# `_EPOCH_RE = ^1\d{9}$` was documented with its range and tested only in the
+# middle, which makes the expiry latent: on 2033-05-18 the rule stops matching,
+# nothing raises, and created_at just gets emptier. The four tests below turn
+# that into a statement someone can read, and — on the day it matters — a test
+# that fails. The seconds are measured, not copied from the comment:
+#   python -c "from datetime import datetime,UTC; print(datetime.fromtimestamp(
+#     1999999999, tz=UTC))"  ->  2033-05-18 03:33:19+00:00
+# --------------------------------------------------------------------------- #
+
+EPOCH_FIRST_ACCEPTED = "1000000000"  # 2001-09-09 01:46:40 UTC
+EPOCH_LAST_ACCEPTED = "1999999999"  # 2033-05-18 03:33:19 UTC
+EPOCH_ONE_SECOND_PAST = "2000000000"  # 2033-05-18 03:33:20 UTC — one second later
+EPOCH_IN_2034 = "2019686400"  # 2034-01-01 00:00:00 UTC
+
+
+def test_the_epoch_window_is_exactly_the_range_the_comment_claims():
+    """Both ends, so the documented range is enforced rather than asserted.
+
+    The comment above `_EPOCH_RE` says 2001-09-09 through 2033-05-18. Checked
+    against the clock rather than believed: these are the first and last seconds
+    a 10-digit integer beginning with 1 can express, and they parse to exactly
+    those two dates.
+    """
+    assert tf.parse_timestamp(EPOCH_FIRST_ACCEPTED) == datetime(2001, 9, 9, 1, 46, 40)
+    assert tf.parse_timestamp(EPOCH_LAST_ACCEPTED) == datetime(2033, 5, 18, 3, 33, 19)
+
+
+def test_the_epoch_rule_lapses_mid_morning_on_2033_05_18_not_at_a_tidy_boundary():
+    """The shape of the expiry, which the stated range alone hides.
+
+    A reader who sees 'through 2033-05-18' will assume the whole of that day
+    works and that a year boundary is the thing to watch. Neither is true: the
+    very next second — same date, 03:33:20 — is already outside the pattern and
+    is not parsed at all. Whoever is on call that morning gets a column that
+    empties from one row to the next, with no version change to blame.
+    """
+    assert tf.parse_timestamp(EPOCH_ONE_SECOND_PAST) is None
+    lapsed_on = datetime.fromtimestamp(int(EPOCH_ONE_SECOND_PAST), tz=UTC).date()
+    assert lapsed_on == date(2033, 5, 18)
+    last_good = tf.parse_timestamp(EPOCH_LAST_ACCEPTED)
+    assert last_good is not None and last_good.date() == lapsed_on
+
+
+def test_a_2034_epoch_is_not_recognised_by_any_rule_in_this_module():
+    """Not merely missed by the epoch branch — missed by the format loop too.
+
+    An 11-digit or 2-leading epoch falls through `_EPOCH_RE` and then through all
+    seven strptime formats, so there is no second line of defence. If this file
+    is still reading epochs in 2034 the pattern has to widen to `^[12]\\d{9}$`
+    (good to 2033 -> 2065) and this test is where that change gets proven.
+    """
+    assert tf.parse_timestamp(EPOCH_IN_2034) is None
+    assert not tf._EPOCH_RE.match(EPOCH_IN_2034)
+    for fmt in tf.TIMESTAMP_FORMATS:
+        with pytest.raises(ValueError):
+            datetime.strptime(EPOCH_IN_2034, fmt)
+
+
+def test_an_expired_epoch_degrades_silently_which_is_the_reason_to_test_it_now():
+    """The failure is a flag, not an exception — so it is invisible per-row.
+
+    The row survives (the grain is sacred), created_at is NULL, and the only
+    trace is `created_at_unparsed`. Nothing about that reads as 'a parsing rule
+    reached its end date'. On a full load MIN_CREATED_AT_PARSED would catch the
+    collapse; on a partial batch nothing would.
+    """
+    row = tf.transform_row({"created_at": EPOCH_IN_2034}, {})
+    assert row["created_at"] is None
+    assert "created_at_unparsed" in str(row["quality_flags"])
 
 
 def test_created_at_parse_rate(silver):
@@ -848,6 +923,219 @@ def test_category_lookup_is_case_insensitive(tmp_path):
     seed = tmp_path / "m.csv"
     seed.write_text("raw_value,canonical\nHVAC,Climate\n")
     assert tf.load_category_map(seed) == {"hvac": "Climate"}
+
+
+# --------------------------------------------------------------------------- #
+# The approval gate — enforcement, and the measurement that argues with it
+#
+# `load_category_map` refuses a model-decided row below CONFIDENCE_FLOOR unless a
+# human countersigned it. The awkward part, and the reason these tests exist in
+# this shape: `make eval` measured that confidence does NOT predict correctness
+# on this set (sub-0.9 4/4 correct, 0.9-and-above 26/27, the one error at 1.00).
+# So the tests below assert two things at once — the gate really withholds, and
+# the committed seed's output is unchanged because a human signed the four rows
+# the floor would otherwise have taken. Either half alone would be a half-truth.
+# --------------------------------------------------------------------------- #
+
+_GATED_HEADER = "raw_value,canonical,decided_by,tickets,confidence,countersigned_by\n"
+
+
+def _gated_seed(tmp_path, *rows: str, header: str = _GATED_HEADER):
+    seed = tmp_path / "category_map.csv"
+    seed.write_text(header + "".join(row + "\n" for row in rows))
+    return seed
+
+
+def test_an_uncountersigned_model_row_below_the_floor_never_reaches_the_mapping(tmp_path):
+    """The gate is the point. A convention nothing enforces is a note."""
+    seed = _gated_seed(
+        tmp_path,
+        "Misc,GENERAL,model,176,0.80,",
+        "Exterminator,PEST,model,276,1.00,",
+    )
+    assert tf.load_category_map(seed) == {"exterminator": "PEST"}
+
+
+def test_a_countersigned_model_row_below_the_floor_is_admitted(tmp_path):
+    """A human's name is a better signal than the model's opinion of itself.
+
+    Same row, same 0.80, opposite outcome — so what admits it is the review, not
+    the number, which is exactly the claim the eval measurement supports.
+    """
+    seed = _gated_seed(tmp_path, "Misc,GENERAL,model,176,0.80,ujjwal.gupta")
+    assert tf.load_category_map(seed) == {"misc": "GENERAL"}
+
+
+def test_a_code_decided_row_is_never_subject_to_the_confidence_floor(tmp_path):
+    """'hvac' -> HVAC is an identity match, not a judgement.
+
+    Sending it to review would train a reviewer to wave rows through, which is
+    how a gate becomes a rubber stamp. The 0.10 here is deliberately absurd: even
+    then the floor must not apply, because `decided_by` says no model was asked.
+    """
+    seed = _gated_seed(tmp_path, "hvac,HVAC,code,122,0.10,")
+    assert tf.load_category_map(seed) == {"hvac": "HVAC"}
+
+
+def test_a_human_decided_row_is_never_subject_to_the_confidence_floor(tmp_path):
+    """`decided_by = human` IS the review — 'DELETE ME' -> TEST in the real seed.
+
+    Gating it would demand a countersignature on a row a human wrote by hand,
+    which is a checkpoint asking someone to approve their own decision.
+    """
+    seed = _gated_seed(tmp_path, "DELETE ME,TEST,human,5,0.00,")
+    assert tf.load_category_map(seed) == {"delete me": "TEST"}
+
+
+def test_the_floor_is_inclusive_so_a_row_exactly_at_it_is_admitted(tmp_path):
+    """Not academic: 'Vertical Transport' (163 tickets) and 'cold' sit on 0.90.
+
+    The prompt asks the model to go *below* 0.9 when it wants a human, so 0.90
+    is the model declining to ask. Reading the floor as `<=` would withhold two
+    rows the instruction says are fine.
+    """
+    seed = _gated_seed(tmp_path, "Vertical Transport,ELEVATOR,model,163,0.90,")
+    assert tf.load_category_map(seed) == {"vertical transport": "ELEVATOR"}
+    assert tf.CONFIDENCE_FLOOR == 0.9
+
+
+def test_a_model_row_with_no_recorded_confidence_fails_closed(tmp_path):
+    """'We do not know how sure it was' is not 'it was sure'.
+
+    The alternative — admit when the column is blank — makes the entire gate
+    removable by deleting one header field, which is the same as not having one.
+    """
+    seed = _gated_seed(
+        tmp_path,
+        "Misc,GENERAL,model,176,,",
+        "Other,GENERAL,model,166,not-a-number,",
+        "Exterminator,PEST,model,276,1.00,",
+    )
+    assert tf.load_category_map(seed) == {"exterminator": "PEST"}
+
+
+def test_a_seed_written_before_the_countersign_column_existed_still_loads(tmp_path):
+    """Every column the gate reads is optional, and this is the proof.
+
+    The first version of this file had two columns. A seed like that has no
+    `decided_by`, so nothing is model-decided, so nothing is withheld — the gate
+    cannot retroactively condemn rows that predate it.
+    """
+    seed = _gated_seed(
+        tmp_path,
+        "HVAC,Climate",
+        "Misc,General",
+        header="raw_value,canonical\n",
+    )
+    assert tf.load_category_map(seed) == {"hvac": "Climate", "misc": "General"}
+
+
+def test_every_withheld_row_is_named_in_the_log_with_its_confidence(tmp_path, caplog):
+    """A gate that withholds silently is the failure this repo is built to avoid.
+
+    Same shape as a mistyped quality flag: rows disappear, nothing raises, and
+    the dashboard reads as healthy. The warning has to carry the raw value, the
+    mapping it refused and the number it refused it on, or the next person sees
+    517 tickets go unmapped and no reason anywhere.
+    """
+    seed = _gated_seed(
+        tmp_path,
+        "Misc,GENERAL,model,176,0.80,",
+        "Other,GENERAL,model,166,0.50,",
+        "Exterminator,PEST,model,276,1.00,",
+    )
+    with caplog.at_level(logging.WARNING, logger="pipeline.transform"):
+        tf.load_category_map(seed)
+
+    logged = caplog.text
+    assert "'Misc' -> GENERAL" in logged
+    assert "0.80" in logged and "'Other' -> GENERAL" in logged and "0.50" in logged
+    assert "Exterminator" not in logged  # admitted rows are not noise in a warning
+    assert "countersigned_by" in logged  # and the message says how to admit them
+
+
+def test_the_committed_seed_maps_exactly_what_it_mapped_before_the_gate_existed():
+    """THE 'OUTPUT UNCHANGED' CLAIM, ASSERTED RATHER THAN WRITTEN DOWN.
+
+    tests/fixtures/category_golden.csv is a frozen byte copy of this seed from
+    before the gate was added, and it has no countersign columns at all. Reading
+    it the way `load_category_map` read the seed *then* — raw_value -> canonical,
+    lowercased, no gate — must give the same 54 entries the gated reader gives
+    now. If a future edit removes a countersignature, or moves the floor, this
+    fails and names the difference instead of 517 tickets quietly unmapping.
+    """
+    golden = ROOT / "tests" / "fixtures" / "category_golden.csv"
+    with golden.open(newline="", encoding="utf-8") as fh:
+        before = {
+            row["raw_value"].strip().lower(): row["canonical"].strip()
+            for row in csv.DictReader(fh)
+        }
+
+    assert tf.load_category_map() == before
+    assert len(before) == 54  # 70 seed rows, 54 distinct lowercased keys
+
+
+def test_the_four_sub_floor_rows_in_the_committed_seed_are_all_countersigned():
+    """Names them, so the set the gate depends on cannot grow unnoticed.
+
+    Four rows, 517 tickets. A fifth sub-floor row arriving from a re-run without
+    a signature is a real change in what silver publishes, and it should have to
+    walk past this assertion rather than past a log line nobody read.
+    """
+    with tf.CATEGORY_MAP_FILE.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+
+    sub_floor = [
+        r
+        for r in rows
+        if r["decided_by"] == "model" and float(r["confidence"]) < tf.CONFIDENCE_FLOOR
+    ]
+    assert {r["raw_value"] for r in sub_floor} == {"???", "Maintenance", "Misc", "Other"}
+    assert sum(int(r["tickets"]) for r in sub_floor) == 517
+    for row in sub_floor:
+        assert row["countersigned_by"], f"{row['raw_value']} is sub-floor and unsigned"
+        # The signature has to carry its evidence, not just a name. The reason
+        # cites the calibration split because that is why a human overrode a
+        # threshold rather than deferring to it.
+        assert "4/4" in row["countersign_reason"] and "26/27" in row["countersign_reason"]
+
+
+def test_withholding_the_four_sub_floor_rows_would_cost_517_tickets(bronze_frame):
+    """What a naive confidence gate would actually do, measured on the real file.
+
+    This is the number that makes the countersignatures worth writing rather
+    than a formality: `category_unmapped` goes 5 -> 522 and 89 rows that were
+    otherwise clean become flagged — and the eval says all four mappings are
+    correct. A gate that fires on this signal alone destroys information to
+    enforce a rule its own measurement does not support.
+    """
+    admitted = tf.load_category_map()
+    naive = {k: v for k, v in admitted.items() if k not in {"???", "maintenance", "misc", "other"}}
+    assert len(admitted) - len(naive) == 4
+
+    with_signatures = tf.transform(bronze_frame, category_map=admitted)
+    without = tf.transform(bronze_frame, category_map=naive)
+    assert with_signatures.flag_counts["category_unmapped"] == 5
+    assert without.flag_counts["category_unmapped"] == 5 + 517
+    assert int((without.frame["quality_flags"] != "").sum()) - int(
+        (with_signatures.frame["quality_flags"] != "").sum()
+    ) == 89
+
+
+def test_a_withheld_mapping_is_flagged_downstream_rather_than_lost(tmp_path):
+    """End to end: the gate's refusal has to be visible in the data too.
+
+    Withholding is not deleting. The ticket keeps its raw category and picks up
+    `category_unmapped`, so a withheld row is countable in silver rather than
+    indistinguishable from a value the agent never saw.
+    """
+    seed = _gated_seed(tmp_path, "Misc,GENERAL,model,176,0.80,")
+    frame = pd.DataFrame(
+        [{"source_file": "f.csv", "source_row": 1, "category": "Misc", "created_at": "2024-01-01"}]
+    )
+    out = tf.transform(frame, category_map=tf.load_category_map(seed)).frame
+    assert out.iloc[0]["category"] == "Misc"
+    assert "category_unmapped" in out.iloc[0]["quality_flags"]
 
 
 # --------------------------------------------------------------------------- #

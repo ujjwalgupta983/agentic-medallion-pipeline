@@ -1,9 +1,10 @@
 """Gold — what to do about it.
 
 Deliberately the thinnest module in the pipeline, and the thinness is the design.
-Gold is three plain views (see sql/gold.sql for why plain and not materialised),
-so there is no data to move: applying the DDL *is* the build. What is left for
-Python is the part SQL cannot do for itself — verifying that the views cover the
+Gold is three plain business views over silver plus gold.pipeline_health over the
+run log (see sql/gold.sql for why plain and not materialised), so there is no
+data to move: applying the DDL *is* the build. What is left for Python is the
+part SQL cannot do for itself — verifying that the business views cover the
 population they claim to, and writing that fact to the run log.
 
 THE VERIFICATION IS NOT DECORATION. Every gold view buckets silver by keys that
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from decimal import Decimal
 
 from psycopg2.extensions import connection as Connection
 
@@ -37,18 +39,35 @@ log = logging.getLogger(__name__)
 # is owned elsewhere.
 GOLD_SCHEMA_FILE = ROOT / "sql" / "gold.sql"
 
-# view name -> the column carrying that view's base denominator.
+# BUSINESS view name -> the column carrying that view's base denominator.
 #
 # The names differ on purpose rather than being unified to `ticket_count`: in
 # ops_scorecard the count is tickets CREATED in a month, which is a different
 # statement from cost_by_building's count of tickets that exist. A shared name
 # would imply they are the same measure sliced differently, and at month grain
 # they are not.
+#
+# THIS IS NOT A LIST OF THE VIEWS IN THE GOLD SCHEMA. It is the register of views
+# whose population is the non-test silver ticket set, and `verify` below asserts
+# exactly that of each entry. sql/gold.sql also defines gold.pipeline_health,
+# which is deliberately absent: its population is pipeline RUNS, it never reads
+# silver.tickets, and it has no column that could sum to 10,259. Adding it here
+# would make `verify` demand a ticket count from a table of run durations, which
+# fails on the first build and every build after it. If you are adding a view,
+# ask whether every non-test silver row lands in exactly one of its buckets —
+# only then does it belong in this dict. tests/test_gold.py pins both halves:
+# that pipeline_health exists, and that verify() still passes with it there.
 GOLD_VIEWS: dict[str, str] = {
     "ops_scorecard": "tickets_created",
     "sla_performance": "tickets",
     "cost_by_building": "ticket_count",
 }
+
+# Everything sql/gold.sql defines, business or not. Used only to state the fact
+# that the two sets differ, and by the tests that keep them honest — nothing in
+# the build path iterates it, because there is nothing generic to do to a view
+# whose denominator is not comparable with the others'.
+HEALTH_VIEWS: tuple[str, ...] = ("pipeline_health",)
 
 # The population every gold view is built over: silver minus the 21 QA rows.
 # Written once here and once in sql/gold.sql, and `verify` is what keeps the two
@@ -66,7 +85,12 @@ class GoldResult:
 
     @property
     def rows_out(self) -> int:
-        """Aggregate rows published across all three views."""
+        """Aggregate rows published across the three business views.
+
+        pipeline_health is not counted. Its rows are stages, not aggregated
+        tickets, and adding them to this number would put a run count into a
+        column the run summary prints as the gold stage's output.
+        """
         return sum(self.view_rows.values())
 
     @property
@@ -75,7 +99,11 @@ class GoldResult:
 
 
 def apply_schema(conn: Connection) -> None:
-    """Apply sql/gold.sql. Idempotent — it drops and recreates all three views."""
+    """Apply sql/gold.sql. Idempotent — it drops and recreates every gold view.
+
+    That is the three business views in GOLD_VIEWS plus HEALTH_VIEWS; only the
+    former are verified, for the reason written above GOLD_VIEWS.
+    """
     with conn.cursor() as cur:
         cur.execute(GOLD_SCHEMA_FILE.read_text())
     conn.commit()
@@ -107,7 +135,11 @@ def coverage(conn: Connection, view: str) -> int:
 
 
 def verify(conn: Connection) -> tuple[dict[str, int], dict[str, int]]:
-    """Check every view returns rows and accounts for every business ticket.
+    """Check every BUSINESS view returns rows and accounts for every business ticket.
+
+    Iterates GOLD_VIEWS, not the gold schema. gold.pipeline_health is skipped by
+    construction rather than by an exclusion list, which is the point of keeping
+    the register separate from the schema — see the note above GOLD_VIEWS.
 
     Raises AssertionError on either failure. Both are silent in production
     otherwise: an empty view looks like a quiet week, and a view that loses rows
@@ -143,8 +175,11 @@ def build(conn: Connection) -> GoldResult:
     """Apply the gold DDL and verify it. Safe to re-run.
 
     Idempotent by construction and not by effort: the views hold no data, so a
-    second run recreates the same three definitions over the same silver rows and
-    every query returns byte-identical results.
+    second run recreates the same definitions over the same silver rows and every
+    query returns byte-identical results. The one exception is by design —
+    gold.pipeline_health reads the run log, which this very run is appending to,
+    so it MOVES between builds. That is the difference between a dashboard and a
+    business view, and it is why it is not in GOLD_VIEWS.
 
     Unlike silver, the schema is applied INSIDE `run_stage` — for gold the DDL is
     the entire build, so a DROP that fails against a dependent view is a failed
@@ -173,6 +208,67 @@ def build(conn: Connection) -> GoldResult:
     return result
 
 
+# --------------------------------------------------------------------------- #
+# The dashboard
+# --------------------------------------------------------------------------- #
+
+_HEALTH = """
+SELECT stage, last_status, runs_in_window, runs_measured, failures_in_window,
+       failure_rate, last_rows_out, rows_out_delta, p50_duration_seconds,
+       p90_duration_seconds, reliability
+FROM gold.pipeline_health
+ORDER BY stage
+"""
+
+
+def _cell(value: Decimal | float | None, places: int = 0, signed: bool = False) -> str:
+    """A number for the health table, or '-' when there is nothing to say.
+
+    NULL prints as a gap and never as 0. rows_out_delta is NULL on a stage's
+    first run, and a 0 there would read as "the pipeline is stable" rather than
+    as "there is nothing to compare against yet" — the same distinction the view
+    itself is careful about.
+    """
+    if value is None:
+        return "-"
+    number = float(value)  # psycopg2 hands NUMERIC back as Decimal, not float
+    return f"{number:+,.{places}f}" if signed else f"{number:,.{places}f}"
+
+
+def render_health(conn: Connection) -> str:
+    """gold.pipeline_health as a fixed-width table, for a terminal.
+
+    The point of the view is that the run log stops being a table somebody might
+    query and becomes something they actually read, and a view nobody has a
+    command for is still a table somebody might query. Deliberately read-only and
+    deliberately not part of `build`: printing the dashboard must never be a
+    reason to write a row to the thing it is reporting on.
+
+    Shaped like run.PipelineReport.render for the obvious reason — anyone looking
+    at both in one terminal should not have to re-learn where the columns are.
+    """
+    rule = "=" * 78
+    lines = [rule, "  PIPELINE HEALTH — gold.pipeline_health", rule]
+    lines.append(
+        f"  {'stage':<12}{'last':<9}{'runs':>6}{'fail':>6}{'rate':>8}"
+        f"{'rows out':>11}{'delta':>9}{'p50 s':>8}{'p90 s':>8}"
+    )
+    lines.append("  " + "-" * 76)
+    with conn.cursor() as cur:
+        cur.execute(_HEALTH)
+        rows = cur.fetchall()
+    for stage, status, runs, measured, fails, rate, out, delta, p50, p90, why in rows:
+        lines.append(
+            f"  {stage:<12}{status:<9}{runs:>6}{fails:>6}{_cell(rate, 4):>8}"
+            f"{_cell(out):>11}{_cell(delta, signed=True):>9}"
+            f"{_cell(p50, 2):>8}{_cell(p90, 2):>8}"
+        )
+        lines.append(f"      {measured} measured — {why}")
+    lines.append("  " + "-" * 76)
+    lines.append(rule)
+    return "\n".join(lines)
+
+
 def main() -> None:  # pragma: no cover - entry point
     from pipeline import db
 
@@ -184,6 +280,7 @@ def main() -> None:  # pragma: no cover - entry point
         print(f"gold: {result.rows_out} aggregate rows over {result.rows_in} business rows")
         for view, rows in result.view_rows.items():
             print(f"  {rows:6d}  gold.{view}  (covers {result.coverage[view]} tickets)")
+        print(render_health(conn))
     finally:
         conn.close()
 

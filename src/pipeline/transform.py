@@ -26,6 +26,7 @@ from __future__ import annotations
 import csv
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -104,6 +105,18 @@ TIMESTAMP_FORMATS: tuple[str, ...] = (
 
 # A 10-digit integer beginning with 1 — i.e. 2001-09-09 through 2033-05-18.
 # Narrow on purpose: it must not swallow a ticket number or a zip code.
+#
+# THE RANGE IS AN EXPIRY DATE, so it is pinned from both sides in
+# tests/test_transform.py rather than only stated here. Measured: the first
+# second it accepts is 1000000000 = 2001-09-09 01:46:40 UTC and the last is
+# 1999999999 = 2033-05-18 03:33:19 UTC. Note where that lands — 2000000000 is
+# 03:33:20 on the SAME DAY, so the rule does not lapse tidily at a year
+# boundary, it lapses mid-morning on 2033-05-18 and takes every later epoch with
+# it. Nothing raises when it does: an unmatched epoch falls through the format
+# loop and returns None, so the column just gets emptier, which is the exact
+# failure mode this module is built to make loud. The floor at
+# MIN_CREATED_AT_PARSED catches it on a full load; the boundary tests state it
+# now, while there is still time to widen the pattern.
 _EPOCH_RE = re.compile(r"^1\d{9}$")
 
 # The two numeric day/month layouts, for the ambiguity check below.
@@ -214,7 +227,10 @@ def parse_cost(value: str | None) -> tuple[float | None, bool]:
 # 0 (484 rows) means unset, -1 (9 rows) is an error marker. None of the three
 # is a duration, and the cost of pretending otherwise is large: the mean over
 # everything numeric is 104.0 hours against a clean-domain 31.2, and all 557
-# no-SLA tickets score as trivially compliant against a 999-hour target.
+# no-SLA tickets score as trivially compliant against a 999-hour target. The
+# three counts and both means are asserted in tests/test_profile_expectations.py
+# — sql/silver.sql and sql/gold.sql quote the same figures, so they move together
+# or one of the three is lying.
 SLA_DOMAIN: frozenset[int] = frozenset({4, 8, 24, 48, 72})
 
 
@@ -259,8 +275,11 @@ def sla_met(hours: float | None, sla: int | None) -> bool | None:
 # dict is faster to write than the prompt, and it is correct by construction.
 #
 # Use an agent where the input space is open and unbounded (see `category`, 71
-# distinct free-text values after repair). Use a dict where it is closed. The
-# skill is telling the two apart.
+# distinct free-text values after repair — 70 labels plus the blank). Use a dict
+# where it is closed. The skill is telling the two apart, and the whole argument
+# is the cardinality: tests/test_profile_expectations.py pins 22 against 71, so
+# the day the closed set stops being closed this reads as a failure rather than
+# as prose.
 PRIORITY_MAP: dict[str, str] = {
     "crit": "CRITICAL",
     "critical": "CRITICAL",
@@ -298,7 +317,9 @@ def normalise_priority(value: str | None) -> str | None:
 
 UNKNOWN_BUILDING = "UNKNOWN"
 
-# 17 real sites plus four junk spellings. Junk is canonicalised to one token
+# 17 real sites plus four junk spellings — a fact about this file, not about the
+# frozenset below, which lists six and is allowed to be wider; both counts are
+# asserted in tests/test_profile_expectations.py. Junk is canonicalised to one token
 # rather than kept in a parallel `building_raw` column: one column plus a flag
 # carries the same information, and bronze still holds the byte-exact original
 # for anyone who needs to audit it.
@@ -330,7 +351,10 @@ def normalise_building(value: str | None) -> tuple[str, bool]:
 # True. Move the catch-all above rule 1 and all 823 unresolved duplicates are
 # reported as resolved, with nothing failing. There is a regression test that
 # reorders the rules and asserts the damage, because a comment saying "do not
-# reorder" is not enforcement.
+# reorder" is not enforcement. That test proves the mechanism;
+# tests/test_profile_expectations.py pins the SIZE of the damage — 823 / 3,204 /
+# 4,678, and that all 8,705 non-blank notes still collapse to 37 templates, which
+# is the licence for classifying with four regexes instead of a second agent.
 _DUPLICATE_RE = re.compile(r"duplicate of", re.IGNORECASE)
 _UNRESOLVED_RE = re.compile(
     r"temporary fix|scheduled for|parts on order|could not be reproduced",
@@ -380,7 +404,10 @@ def parse_dup_target(note: str | None) -> int | None:
 # in that gap. The `description` half of the test is redundant on this file
 # (all 46 rows with a long category also have a short description) and is kept
 # as a guard, so a future file with genuinely verbose categories does not get
-# silently scrambled.
+# silently scrambled. The gap is what makes 28 arbitrary rather than tuned, so it
+# is asserted rather than remembered: tests/test_profile_expectations.py checks
+# every cut in 19..29 still selects the same rows, and that the guard still
+# selects nothing.
 _MAX_CATEGORY_LEN = 28
 _MAX_SWAPPED_DESCRIPTION_LEN = 19
 
@@ -401,11 +428,16 @@ _TEST_CATEGORIES = frozenset({"delete me"})
 _TEST_DESCRIPTIONS = frozenset({"ignore this row", "."})
 
 # NOT test markers, deliberately: 'admin' (7 rows) and 'system' (5 rows).
-# Automated ticket creation is a real business event and those 12 tickets have
-# real costs and real SLAs attached. A blanket "suspicious username" rule reads
-# as thorough and quietly deletes them. Likewise the 22 rows whose ticket_id is
-# 'N/A'/'NULL'/'' are real tickets with a broken key, not test rows — a missing
-# identifier is a data-entry failure, not evidence of fabrication.
+# Automated ticket creation is a real business event and those tickets carry real
+# costs and real SLAs. A blanket "suspicious username" rule reads as thorough and
+# quietly deletes them. Likewise the 22 rows whose ticket_id is 'N/A'/'NULL'/''
+# are real tickets with a broken key, not test rows — a missing identifier is a
+# data-entry failure, not evidence of fabrication.
+#
+# Both sentences are about the RULE, not the outcome, and the difference is
+# measured in tests/test_profile_expectations.py: 6 of the 12 automation rows and
+# 7 of the 22 broken-id rows reach gold as business rows; the rest are excluded as
+# test rows on independent evidence. Do not read either count as a mart total.
 _NON_TEST_AUTOMATION = frozenset({"admin", "system"})
 
 
@@ -439,6 +471,75 @@ def is_test_row(
 
 CATEGORY_MAP_FILE = ROOT / "seeds" / "category_map.csv"
 
+# THE APPROVAL GATE — and the measurement that argues against its own threshold.
+# Both halves are true, and writing down only the first would be dishonest.
+#
+# What it does: a `decided_by = model` row whose confidence is below this floor
+# does not reach silver unless a human has countersigned that specific mapping.
+# That is the difference between a convention and a checkpoint. `decided_by`
+# already recorded who decided; a provenance column nothing enforces is a note.
+#
+# What the evidence says. `make eval` scored the 31 model answers in the
+# committed seed and split them on the prompt's own 0.9 instruction
+# (agent_output/eval_offline.json): the four sub-0.9 answers were 4/4 CORRECT,
+# the 27 at-or-above were 26/27, and the single error — 'DELETE ME' -> UNKNOWN,
+# which a human later corrected to TEST — arrived at confidence 1.00. On this
+# sample the floor selects exactly the wrong rows. It is not a correctness
+# filter and must not be described as one.
+#
+# So the floor does not decide the mapping; it decides WHO HAS TO LOOK. Refusing
+# on the number alone would withhold '???', 'Maintenance', 'Misc' and 'Other'
+# and drop the 517 tickets behind them into `category_unmapped` — measured on a
+# full load, the flag moves 5 -> 522 and 89 otherwise-clean rows become flagged
+# — on the strength of a signal this repo has measured as uninformative. All
+# four are countersigned in the seed, so the gate is enforced today AND admits
+# everything: the pipeline's output is unchanged, which is the honest outcome
+# when a human looks and the measurement supports what they see.
+#
+# WHAT WOULD FLIP THIS. Four sub-0.9 answers on one file is not a calibration
+# curve — it is too small to conclude anything in either direction, including
+# the conclusion above. Re-measure on more data: a second source file, or the
+# independently-produced hand labels docs/REVIEW.md P2 asks for. If sub-floor
+# answers are then measurably worse, the floor earns the right to withhold
+# outright rather than merely demand a signature. If they are measurably no
+# worse on a sample large enough to say so, delete the floor rather than keep a
+# checkpoint no evidence supports.
+CONFIDENCE_FLOOR = 0.9
+
+
+def _withhold_reason(row: Mapping[str, str | None]) -> str | None:
+    """Why the gate refuses this seed row, or None when it may be admitted.
+
+    Only `decided_by = model` is subject to the floor. A code row is an identity
+    match on the canonical's own name — 'hvac' -> HVAC contains no judgement to
+    review — and a `human` row IS the review. Putting either behind the floor
+    would ask a reviewer to re-approve a decision no model made, and a gate that
+    fires on rows nobody doubts is a gate people learn to wave through.
+
+    Fail CLOSED when the confidence is missing or unreadable. "We do not know how
+    sure the model was" is not "the model was sure", and admitting on an absent
+    column would make the whole gate removable by deleting one header field. The
+    strict reading costs nothing silent: the row is named in the warning below,
+    and a human can countersign it in one line.
+    """
+    if (row.get("decided_by") or "").strip().lower() != "model":
+        return None
+    # Checked BEFORE the confidence is even parsed: a countersignature is a human
+    # saying "I read this mapping and it is right", which is a strictly better
+    # signal than any number the model reports about itself.
+    if (row.get("countersigned_by") or "").strip():
+        return None
+    recorded = (row.get("confidence") or "").strip()
+    if not recorded:
+        return "no confidence recorded"
+    try:
+        confidence = float(recorded)
+    except ValueError:
+        return f"confidence {recorded!r} is not a number"
+    if confidence < CONFIDENCE_FLOOR:
+        return f"confidence {confidence:.2f} is below the {CONFIDENCE_FLOOR:.2f} floor"
+    return None
+
 
 def load_category_map(path: Path | None = None) -> dict[str, str]:
     """Load raw_value -> canonical, or {} when the seed does not exist yet.
@@ -453,6 +554,18 @@ def load_category_map(path: Path | None = None) -> dict[str, str]:
     would fan a merge out to extra rows and silently break the grain invariant,
     and it would break it in the layer whose entire job is to preserve it. A
     dict cannot fan out; a duplicate key just loses, loudly, here.
+
+    THIS FUNCTION IS THE APPROVAL GATE. A model row below `CONFIDENCE_FLOOR`
+    that no human has countersigned never enters the returned dict, so its
+    tickets keep the raw value and pick up `category_unmapped` downstream. The
+    gate lives here rather than in the agent because the agent is a separate
+    program a human runs on purpose, while this is the code path every silver
+    load takes — enforcing at the producer only stops the producer.
+
+    Every column the gate reads is OPTIONAL. A seed written before any of them
+    existed — the two-column files in tests/test_transform.py, or the first
+    version of this file — has no `decided_by`, so nothing is model-decided, so
+    nothing is withheld and it loads exactly as it always did.
     """
     path = path or CATEGORY_MAP_FILE
     if not path.exists():
@@ -460,11 +573,22 @@ def load_category_map(path: Path | None = None) -> dict[str, str]:
         return {}
 
     mapping: dict[str, str] = {}
+    withheld: list[str] = []
     with path.open(newline="", encoding="utf-8") as fh:
         for row in csv.DictReader(fh):
             raw, canonical = row.get("raw_value"), row.get("canonical")
             if not raw or not canonical:
                 continue
+
+            refusal = _withhold_reason(row)
+            if refusal is not None:
+                # Collected by name and confidence, never dropped quietly. A gate
+                # that withholds in silence fails the same way a mistyped flag
+                # does: the data gets emptier, nothing raises, and the dashboard
+                # built on it reads as healthy.
+                withheld.append(f"{raw.strip()!r} -> {canonical.strip()} ({refusal})")
+                continue
+
             key = raw.strip().lower()
             if key in mapping and mapping[key] != canonical.strip():
                 log.warning(
@@ -477,7 +601,23 @@ def load_category_map(path: Path | None = None) -> dict[str, str]:
                 continue
             mapping[key] = canonical.strip()
 
-    log.info("loaded %d category mappings from %s", len(mapping), path.name)
+    if withheld:
+        log.warning(
+            "category gate: %d model mapping(s) in %s WITHHELD — %s. Their tickets "
+            "keep the raw value and are flagged category_unmapped. To admit one, a "
+            "human checks the mapping and puts their name in `countersigned_by` on "
+            "that row.",
+            len(withheld),
+            path.name,
+            "; ".join(withheld),
+        )
+
+    log.info(
+        "loaded %d category mappings from %s (%d withheld by the confidence gate)",
+        len(mapping),
+        path.name,
+        len(withheld),
+    )
     return mapping
 
 

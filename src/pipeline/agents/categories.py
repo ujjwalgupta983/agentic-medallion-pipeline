@@ -50,8 +50,23 @@ RUN_LOG = ROOT / "agent_output" / "classification_run.json"
 # 70 labels, so pointing it at seeds/category_map.csv overwrites 30 reviewed
 # model rows and the 1 human override with nothing, and the next silver load
 # still exits 0 — flagged goes 8161 -> 8877 as 700+ tickets fall into
-# category_unmapped. Measured, not hypothetical: it is what `make agents-dry`
-# did before this file grew a default output path and the guard below.
+# category_unmapped.
+#
+# Measured, not hypothetical, and it stayed broken longer than this comment used
+# to admit. An earlier version of these lines said the hazard was closed "before
+# this file grew a default output path and the guard below". There was no guard
+# below, and the default was never reached: `agents/run.py` called `write_seed`
+# with no path at all, so `path or SEED_FILE` selected the reviewed seed on every
+# `make agents-dry`. Declaring a constant is not the same as passing it, and a
+# comment claiming a fix is worse than no comment, because it is the thing that
+# stops the next reader checking. The call now passes this path explicitly and
+# tests/test_agents.py asserts the committed seed is byte-identical afterwards.
+#
+# The counterfactual is the most perishable kind of comment — no amount of use
+# will ever contradict it — so the arithmetic is re-derived against the live
+# table every run in tests/test_profile_expectations.py: 8,161 flagged today,
+# 716 clean rows mapped only by a model or human decision, 8,877 after an
+# overwrite.
 DRY_RUN_FILE = ROOT / "agent_output" / "category_map.dry_run.csv"
 
 # The closed set. A label must land on exactly one of these.
@@ -297,13 +312,86 @@ def load_labels_from_db() -> list[tuple[str, int]]:
     return sorted(tally.items(), key=lambda kv: -kv[1])
 
 
+# Added after the first seed was committed, and therefore read defensively
+# everywhere: `transform.load_category_map` treats them as optional so a seed
+# written before they existed still loads. `countersigned_by` is the one the gate
+# reads; the reason sits in its OWN column rather than overwriting `reason`,
+# because `reason` holds the model's own words and the whole point of the seed's
+# provenance columns is that a later hand never erases an earlier one.
+COUNTERSIGN_COLUMNS: tuple[str, ...] = ("countersigned_by", "countersign_reason")
+
+SEED_COLUMNS: tuple[str, ...] = (
+    "raw_value",
+    "canonical",
+    "decided_by",
+    "tickets",
+    "confidence",
+    "reason",
+    *COUNTERSIGN_COLUMNS,
+)
+
+
+def read_countersignatures(path: Path) -> dict[str, tuple[str, str, str]]:
+    """raw_value -> (the canonical it approves, who signed, why). {} if absent.
+
+    Keyed on `raw_value`, not on row position. The seed is sorted by raw_value
+    and a re-run can legitimately add or drop labels, so a positional carry-over
+    would eventually move a human's name onto somebody else's mapping — which is
+    a worse failure than losing the signature, because it looks reviewed.
+    """
+    if not path.exists():
+        return {}
+    signed: dict[str, tuple[str, str, str]] = {}
+    with path.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            raw = (row.get("raw_value") or "").strip()
+            who = (row.get("countersigned_by") or "").strip()
+            if raw and who:
+                signed[raw] = (
+                    (row.get("canonical") or "").strip(),
+                    who,
+                    (row.get("countersign_reason") or "").strip(),
+                )
+    return signed
+
+
 def write_seed(run: ClassificationRun, labels: dict[str, int], path: Path | None = None) -> Path:
-    """Write the reviewable map. `decided_by` is the column that keeps us honest."""
+    """Write the reviewable map. `decided_by` is the column that keeps us honest.
+
+    THE EXISTING FILE IS READ BEFORE IT IS OVERWRITTEN, for the countersignature
+    columns only. Those are the evidence `transform.load_category_map` gates on,
+    and they are produced by a human reading a row — not by this program, which
+    means this program cannot regenerate them. Blindly rewriting the file would
+    delete every approval and silently re-close the gate on the next
+    `make agents`: four rows and 517 tickets would fall to `category_unmapped`,
+    the run would exit 0, and nothing would say why. A gate whose evidence a
+    re-run deletes is not a gate.
+
+    Nothing else is carried forward. `canonical`, `confidence` and `reason` are
+    this run's answers and must be free to disagree with the last run's; that
+    disagreement is what the eval harness exists to score.
+    """
     path = path or SEED_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
+    carried = read_countersignatures(path)
+
     rows = []
     for raw, canonical in sorted({**run.decided_by_code, **run.decided_by_model}.items()):
         by_model = raw in run.decided_by_model
+        signed = carried.get(raw)
+        if signed is not None and signed[0] != canonical:
+            # A countersignature approves ONE mapping, not a raw_value forever.
+            # The model has changed its answer, which is exactly the case a human
+            # should look at again — carrying the name across would stamp an
+            # unreviewed answer as reviewed, and the gate would wave it through.
+            log.warning(
+                "countersignature on %r dropped: it approved %s, this run says %s — "
+                "the new mapping needs its own review",
+                raw,
+                signed[0],
+                canonical,
+            )
+            signed = None
         rows.append(
             {
                 "raw_value": raw,
@@ -312,15 +400,22 @@ def write_seed(run: ClassificationRun, labels: dict[str, int], path: Path | None
                 "tickets": labels.get(raw, 0),
                 "confidence": f"{run.confidence.get(raw, 1.0):.2f}",
                 "reason": run.reasons.get(raw, "identity match on the canonical name"),
+                "countersigned_by": signed[1] if signed else "",
+                "countersign_reason": signed[2] if signed else "",
             }
         )
-    with path.open("w", newline="") as fh:
-        writer = csv.DictWriter(
-            fh,
-            fieldnames=["raw_value", "canonical", "decided_by", "tickets", "confidence", "reason"],
-        )
+    # encoding pinned to match the reader. `transform.load_category_map` and
+    # `read_countersignatures` above both open with encoding="utf-8"; leaving the
+    # writer on the platform default meant a machine with a non-UTF-8 locale could
+    # write a seed its own pipeline then failed to read, and the countersign
+    # reasons are the first free prose in this file long enough to hit it.
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(SEED_COLUMNS))
         writer.writeheader()
         writer.writerows(rows)
+
+    kept = sum(1 for r in rows if r["countersigned_by"])
+    log.info("wrote %d rows to %s (%d countersignatures carried forward)", len(rows), path, kept)
     return path
 
 

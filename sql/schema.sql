@@ -132,3 +132,92 @@ CREATE TABLE IF NOT EXISTS public.pipeline_runs (
     finished_at TIMESTAMPTZ,
     detail      TEXT
 );
+
+-- ---------------------------------------------------------------------------
+-- Per-flag counts, one row per (run_id, flag).
+--
+-- The failure this pipeline exists to catch is a column quietly getting emptier,
+-- and rows_out above cannot see it: the rows are all still there, just emptier.
+-- transform.py already counts every quality flag on every load and silver.py
+-- already renders those counts into pipeline_runs.detail — as a string, where
+-- nothing can compare this run against the last one. This table is that string
+-- made queryable. `MIN_CREATED_AT_PARSED` in transform.py is the same idea
+-- hard-coded for one flag; this generalises it to the whole vocabulary.
+--
+-- WHY THIS GRAIN — one row per (run_id, flag) — and what was rejected:
+--
+--   1. A wide table, one column per flag. Eleven columns today, an ALTER every
+--      time transform.FLAG_VOCABULARY grows, and a migration on every database
+--      that matters (CREATE TABLE IF NOT EXISTS silently skips new columns —
+--      see the note above silver.tickets' ALTER for what that costs). Long form
+--      makes a new flag a new ROW, which is not a schema change at all.
+--
+--   2. A JSONB blob on pipeline_runs itself. Cheapest to write and the reason
+--      it lost: the run-over-run comparison becomes a jsonb_each over two rows
+--      with no key to constrain, no CHECK to enforce, and no way for the
+--      database to refuse a count larger than the load it came from. It also
+--      puts silver-specific columns on a table every stage writes.
+--
+--   3. Long form here, keyed (run_id, flag). "This flag over the last N runs"
+--      is a WHERE and an ORDER BY, the delta is a join on `flag`, and the
+--      primary key makes a double-write impossible rather than unlikely.
+--
+-- ZERO COUNTS ARE WRITTEN, NOT OMITTED, and this is the load-bearing decision.
+-- If only non-zero flags were stored, a flag going 0 -> 500 would be
+-- indistinguishable from a flag the vocabulary just gained, and a flag going
+-- 500 -> 0 would vanish as a missing row rather than register as the largest
+-- possible move. Writing the whole vocabulary every run means an ABSENT row can
+-- only mean one thing — the vocabulary did not contain that flag at that time —
+-- so the alarm in silver.py can say "new rule shipped" and "the data changed"
+-- as separate sentences. The cost is 11 rows per run instead of ~11; at one run
+-- a night that is 4,015 rows a year, which is not a number worth optimising.
+--
+-- rows_total rides on every row rather than being joined from pipeline_runs.
+-- Two reasons, one practical and one on principle: the practical one is that
+-- pipeline_runs.rows_out is still NULL when these rows are written (run_stage
+-- fills it when the stage ENDS), so the join would silently yield NULL; the
+-- principled one is the house rule from sql/gold.sql — no count ships without
+-- the population it was counted over on the same row. The alarm compares SHARES
+-- of the load, and a share needs its denominator to be a fact, not a lookup.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.pipeline_run_flags (
+    -- ON DELETE CASCADE, unlike silver.tickets.run_id which deliberately does
+    -- not cascade. The difference is what the row IS: a silver ticket is a fact
+    -- about the world whose lineage must not be orphaned, so deleting its run
+    -- must fail. These rows are a fact about the RUN and mean nothing without
+    -- it, so a retention job that prunes pipeline_runs should not have to know
+    -- this table exists in order to succeed.
+    run_id       BIGINT  NOT NULL REFERENCES public.pipeline_runs (run_id) ON DELETE CASCADE,
+
+    -- Not a foreign key to a flag dimension, and not a CHECK against the eleven
+    -- names either. The vocabulary is transform.FLAG_VOCABULARY, which is
+    -- asserted on every `add` in Python and re-asserted against the loaded table
+    -- by tests/test_silver.py; encoding it here as well would mean a DDL
+    -- migration every time a rule is added, in exchange for catching a writer
+    -- that does not exist. This is history, and history must be able to hold a
+    -- flag name that has since been retired.
+    flag         TEXT    NOT NULL,
+
+    rows_flagged INTEGER NOT NULL CHECK (rows_flagged >= 0),
+
+    -- The denominator: rows the load wrote, i.e. the population rows_flagged was
+    -- counted over. Repeated on every row of the run on purpose (see above).
+    rows_total   INTEGER NOT NULL CHECK (rows_total >= 0),
+
+    -- A count cannot exceed the load it was counted over. Enforced rather than
+    -- assumed because the two numbers arrive from different places — the flag
+    -- count from the transformed frame, the total from a COUNT(*) on the table
+    -- — and a mismatch between them is precisely the grain bug the silver load
+    -- rolls back for, showing up one layer over.
+    CONSTRAINT rows_flagged_within_total CHECK (rows_flagged <= rows_total),
+
+    PRIMARY KEY (run_id, flag)
+);
+
+-- NO SECONDARY INDEX, deliberately, and for once the reasoning is not about
+-- size. The only query that reads this table is "the previous successful run's
+-- counts", which resolves a single run_id from pipeline_runs and then hits this
+-- table on the primary key's leading column. A `(flag, run_id)` index would
+-- serve "this flag over time", which is a human at a psql prompt on a few
+-- thousand rows. Flip condition: build it when a dashboard polls per-flag
+-- history on a schedule, or past roughly 1M rows (~250 years of nightly runs).

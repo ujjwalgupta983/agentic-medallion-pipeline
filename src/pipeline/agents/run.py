@@ -42,7 +42,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dry_run:
         run = cat.ClassificationRun(decided_by_code=decided, decided_by_model={})
-        path = cat.write_seed(run, counts)
+        # DRY_RUN_FILE, explicitly. Defaulting the path here writes the REVIEWED
+        # seed, and a dry run knows only what the deterministic rule decides — so
+        # `make agents-dry`, whose whole promise is "no key, no network, no harm",
+        # would silently replace 70 reviewed rows with 39, destroying the 30 the
+        # model decided, the one a human overrode, and every countersignature the
+        # confidence gate in transform.load_category_map depends on. The constant
+        # existed for this and was never passed; the damage needed no network call
+        # and no error, which is what made it worth a test rather than a comment.
+        path = cat.write_seed(run, counts, path=cat.DRY_RUN_FILE)
         print(f"\n  dry run — wrote {len(decided)} rows to {path}")
         print("  the remaining labels stay unmapped until the agent runs.\n")
         return 0
