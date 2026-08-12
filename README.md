@@ -1,5 +1,7 @@
 # AI-Assisted Medallion Pipeline
 
+[![CI](https://github.com/ujjwalgupta983/agentic-medallion-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/ujjwalgupta983/agentic-medallion-pipeline/actions/workflows/ci.yml)
+
 10,280 deliberately broken support tickets in; three business views you can query out. Two LLM
 agents sit **beside** the pipeline, not inside it, so `make run` makes zero network calls, needs no
 API key, and costs nothing.
@@ -288,6 +290,39 @@ the evidence disappears with the rows. So silver records the claim, flags it, an
 | [`docs/REVIEW.md`](docs/REVIEW.md) | a critical review of this repo, and what was done about each finding |
 | [`AGENTS.md`](AGENTS.md) | orientation for AI coding agents working in this repo |
 
-**696 tests pass at 95% statement coverage.** `make test` runs 494 of them with no database, in
-13 seconds. `make lint` gates complexity and function length, not just style. CI runs three jobs
-on every push and asserts idempotency by running the pipeline twice.
+## Verification
+
+**696 tests pass at 95% statement coverage.** `make test` runs 494 of them with no database in ~10
+seconds. `make lint` gates complexity and statement count, not just style — 203 functions, median 12
+lines. CI runs three jobs on every push, asserts idempotency by running the pipeline twice, and
+recomputes the coverage number below so it cannot go stale.
+
+```
+$ make coverage
+Name                                Stmts   Miss  Cover
+src/pipeline/bronze.py                169      1    99%
+src/pipeline/silver.py                169      2    99%
+src/pipeline/transform.py             249      4    98%
+src/pipeline/column_tags.py           197      4    98%
+src/pipeline/gold.py                   91      3    97%
+src/pipeline/agents/telemetry.py      202      9    96%
+src/pipeline/agents/evaluate.py       280     12    96%
+src/pipeline/agents/profile.py        180      9    95%
+src/pipeline/agents/cassette.py        81      5    94%
+src/pipeline/agents/categories.py     138     11    92%
+src/pipeline/agents/llm.py             93     15    84%
+src/pipeline/agents/quality.py        204     46    77%
+src/pipeline/agents/run.py             44     18    59%
+analysis/duplicates.py                634     13    98%
+-----------------------------------------------------------------
+TOTAL                                2984    153    95%
+```
+
+**The three lowest numbers are the honest ones and they are all the same fact:** `agents/run.py`
+(59%), `agents/quality.py` (77%) and `agents/llm.py` (84%) are the code that needs an API key and a
+network. What is *not* covered there is the live-call path — everything reachable without a key is.
+The pipeline itself sits at 97–99%, which is the part a reviewer would actually run.
+
+Coverage is reported, never gated. A `--cov-fail-under` floor on a suite this size mostly teaches
+people to write tests that raise the number; reporting it makes a drop visible, gating it makes it a
+target.
