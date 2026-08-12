@@ -5,3 +5,5 @@ __pycache__/
 .env
 uv.lock
 agent_output/*.log
+data/sample_*.csv
+agent_output/category_map.dry_run.csv
