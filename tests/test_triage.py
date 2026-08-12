@@ -271,3 +271,50 @@ def test_the_step_schema_only_permits_tools_that_exist():
     """The enum is the guardrail: an invented tool name cannot be sent at all."""
     assert set(tg._STEP_SCHEMA["properties"]["tool"]["enum"]) == set(tg.TOOLS_BY_NAME)
     assert tg._STEP_SCHEMA["additionalProperties"] is False
+
+
+def test_every_flag_names_the_column_it_is_about():
+    """The bug that made this map exist, restated as a test.
+
+    The first live run of this agent was asked to explain `category_unmapped` and
+    was handed cost, sla_hours, priority, building and the note -- every column
+    except `category`. It blamed priority casing, marked the outcome `explained`,
+    and proposed normalising the wrong column. The reasoning over that evidence was
+    sound; the evidence was answering a different question.
+
+    So a flag with no mapping is a latent repeat of the same bug, and the tool's
+    fallback text is checked too -- silently showing a blind projection is how this
+    got shipped the first time.
+    """
+    from pipeline.transform import FLAG_VOCABULARY
+
+    missing = sorted(set(FLAG_VOCABULARY) - set(tg._FLAG_COLUMN))
+    assert not missing, (
+        f"{missing} would be investigated without ever showing the column in question"
+    )
+
+
+def test_the_mapped_columns_all_exist_in_the_source():
+    """A typo here degrades silently into the fallback, which reads like a limitation."""
+    from pipeline.config import SOURCE_COLUMNS
+
+    for flag, column in tg._FLAG_COLUMN.items():
+        assert column in SOURCE_COLUMNS, f"{flag} points at '{column}', not a source column"
+
+
+@integration
+def test_the_subject_column_is_shown_and_labelled(conn):
+    """Both halves matter: present in the projection, and named as the subject.
+
+    Named, because the failing run proves the model will reason about whichever
+    column looks interesting if nothing tells it which one is on trial.
+    """
+    out = tg.run_tool(conn, "flagged_examples", "", "category_unmapped")
+    assert "category (THE COLUMN category_unmapped IS ABOUT)" in out
+
+
+@integration
+def test_a_flag_with_no_mapping_says_so_instead_of_showing_the_wrong_columns(conn):
+    out = tg.run_tool(conn, "flagged_examples", "", "invented_flag")
+    assert "no column mapping" in out
+    assert "raw_values" in out, "the dead end has to name the tool that would work"
