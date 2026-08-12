@@ -2,6 +2,14 @@
         agents-dry agent-cost quality quality-dry triage triage-dry clean eval eval-live \
         eval-ablation
 
+# NO .env HANDLING HERE, deliberately. `pipeline.config` loads it with python-dotenv
+# and is imported by every entry point, so there is one place that reads it instead
+# of two that can disagree. An earlier version of this file did the include-and-
+# export dance; it worked, and then config.py made it a second source of truth for
+# the same variable, which is how a stale key in one place quietly beats a fresh one
+# in the other. If a non-Python recipe ever needs a secret, put the include back and
+# say why here.
+
 up:            ## start Postgres and wait for it to be healthy
 	docker compose up -d --wait
 

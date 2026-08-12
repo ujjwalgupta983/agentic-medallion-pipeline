@@ -1,13 +1,33 @@
-"""Configuration, resolved from the environment with working defaults."""
+"""Configuration, resolved from the environment with working defaults.
+
+Imported by everything, so this is where `.env` is loaded — once, before any other
+module reads os.environ. Doing it in each entry point instead would mean every new
+entry point is a chance to forget, and forgetting reproduces the trap this fixed: a
+key sitting in .env was invisible to the code, and `make agents` told somebody who
+had just configured a key that no key was configured.
+"""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 # Repo root, derived from this file's location rather than the cwd, so the
 # pipeline works the same whether it is run from the root or from anywhere else.
 ROOT = Path(__file__).resolve().parents[2]
+
+# override=False is the load-bearing argument: a variable already in the real
+# environment WINS over the file. So `OPENROUTER_API_KEY=... make agents` and a CI
+# secret both beat a stale .env on someone's laptop, which is the precedence order
+# every other tool uses and the only one that makes an explicit override possible.
+#
+# A missing .env is silence, not an error — most checkouts will never have one, and
+# nothing in the pipeline needs it. Loading here rather than in each entry point is
+# deliberate: this module is imported by all of them, so there is one place to get
+# it right instead of one place per CLI to forget.
+load_dotenv(ROOT / ".env", override=False)
 
 DATA_FILE = Path(os.environ.get("TURGON_DATA_FILE", ROOT / "data" / "raw_tickets.csv"))
 SCHEMA_FILE = ROOT / "sql" / "schema.sql"

@@ -32,8 +32,8 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 |---|---|
 | `make run` | the pipeline: bronze → silver → gold. Deterministic, no key, no network |
 | `make ingest` | **one command for an operator**: `make run`, then report or investigate what changed |
-| `make test` | 543 unit tests — **no database needed** |
-| `make test-all` | 799 tests including integration |
+| `make test` | 544 unit tests — **no database needed** |
+| `make test-all` | 800 tests including integration |
 | `make coverage` | statement coverage — **94%** over 3,202 statements |
 | `make lint` | `ruff check` + `mypy`, including complexity and length limits |
 | `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
@@ -105,7 +105,7 @@ redelivery with a *changed* value is counted and named rather than silently drop
 
 **Silver — what it means.** 22 typed columns and exactly the same 10,280 rows, asserted every run.
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — which is what makes 543 of the tests run without Postgres.
+database** — which is what makes 544 of the tests run without Postgres.
 
 **Gold — what the business asks.** Three plain views. No metric ships without its coverage on the
 same row, and `gold.verify()` re-derives each view's denominator at build time, because a row
@@ -384,7 +384,7 @@ the evidence disappears with the rows. So silver records the claim, flags it, an
 
 ## Verification
 
-**799 tests pass at 94% statement coverage.** `make test` runs 543 of them with no database in ~10
+**800 tests pass at 94% statement coverage.** `make test` runs 544 of them with no database in ~10
 seconds. `make lint` gates complexity and statement count, not just style — 212 functions, median 12
 lines. CI runs three jobs on every push, asserts idempotency by running the pipeline twice, and
 recomputes the coverage number below so it cannot go stale.

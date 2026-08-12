@@ -52,7 +52,7 @@ make test
 ```
 
 ```
-543 passed, 202 deselected in 12.86s
+544 passed, 202 deselected in 12.86s
 ```
 
 This is the subset CI runs before it has even finished pulling Postgres. If it passes
@@ -114,7 +114,7 @@ make test-all
 ```
 
 ```
-799 passed in 43.86s
+800 passed in 43.86s
 ```
 
 ---
@@ -554,7 +554,7 @@ The test suite is pinned to the canonical 10,280-row delivery, so after step 15 
 fail until you reset:
 
 ```bash
-make clean && make up && make run && make test-all      # back to 799 passed
+make clean && make up && make run && make test-all      # back to 800 passed
 ```
 
 ---
