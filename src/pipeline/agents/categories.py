@@ -331,6 +331,55 @@ SEED_COLUMNS: tuple[str, ...] = (
 )
 
 
+def _existing_rows(path: Path) -> list[dict[str, str]]:
+    """Every row of the current seed, all columns, unchanged."""
+    if not path.exists():
+        return []
+    with path.open(newline="", encoding="utf-8") as fh:
+        return [{k: (v or "") for k, v in row.items() if k in SEED_COLUMNS}
+                for row in csv.DictReader(fh)]
+
+
+def seeded_labels(path: Path | None = None) -> set[str]:
+    """The raw_values the committed seed already decides, keyed as the map keys are."""
+    path = path or SEED_FILE
+    if not path.exists():
+        return set()
+    with path.open(newline="", encoding="utf-8") as fh:
+        return {
+            (row.get("raw_value") or "").strip().lower()
+            for row in csv.DictReader(fh)
+            if (row.get("raw_value") or "").strip()
+        }
+
+
+def new_labels(
+    labels: list[tuple[str, int]], path: Path | None = None
+) -> list[tuple[str, int]]:
+    """The labels this delivery contains that the seed has never decided.
+
+    THE POINT OF THE WHOLE INCREMENTAL PATH, and the reason it is worth having.
+    This pipeline is built to ingest more than one CSV -- bronze is keyed on
+    (source_file, source_row) precisely so a second delivery lands beside the
+    first -- and every delivery can invent category spellings the seed has never
+    seen. Until now `make agents` re-classified all 70 labels every time, which
+    means a second file cost a full re-review of rows a human had already
+    approved, and the natural response to that is not to run it.
+
+    Sending only the difference makes the agent cheap enough to run per delivery:
+    on a week where nothing new arrives it is zero labels, zero tokens and no
+    network call at all. That is what turns "run the agent by hand, once" into
+    "the pipeline tells you when an agent run is owed", which is the honest shape
+    for a human-gated agent in a repeatable pipeline.
+
+    Matched case-insensitively on the stripped value, because that is exactly how
+    transform.load_category_map keys the map -- a label differing only in case is
+    already decided and must not be paid for twice.
+    """
+    known = seeded_labels(path)
+    return [(value, count) for value, count in labels if value.strip().lower() not in known]
+
+
 def read_countersignatures(path: Path) -> dict[str, tuple[str, str, str]]:
     """raw_value -> (the canonical it approves, who signed, why). {} if absent.
 
@@ -355,7 +404,13 @@ def read_countersignatures(path: Path) -> dict[str, tuple[str, str, str]]:
     return signed
 
 
-def write_seed(run: ClassificationRun, labels: dict[str, int], path: Path | None = None) -> Path:
+def write_seed(
+    run: ClassificationRun,
+    labels: dict[str, int],
+    path: Path | None = None,
+    *,
+    merge: bool = False,
+) -> Path:
     """Write the reviewable map. `decided_by` is the column that keeps us honest.
 
     THE EXISTING FILE IS READ BEFORE IT IS OVERWRITTEN, for the countersignature
@@ -397,13 +452,33 @@ def write_seed(run: ClassificationRun, labels: dict[str, int], path: Path | None
                 "raw_value": raw,
                 "canonical": canonical,
                 "decided_by": "model" if by_model else "code",
-                "tickets": labels.get(raw, 0),
+                "tickets": str(labels.get(raw, 0)),
                 "confidence": f"{run.confidence.get(raw, 1.0):.2f}",
                 "reason": run.reasons.get(raw, "identity match on the canonical name"),
                 "countersigned_by": signed[1] if signed else "",
                 "countersign_reason": signed[2] if signed else "",
             }
         )
+    if merge:
+        # INCREMENTAL. Rows this run did not decide are carried through byte for
+        # byte -- including the human's countersignature, the model's original
+        # reason, and the confidence the gate reads. A merge that re-derived them
+        # would silently restate 70 reviewed decisions as the output of a run that
+        # only looked at three new labels, and the seed is the audit trail.
+        #
+        # Ticket counts are the one thing refreshed on a carried row: they are a
+        # fact about the delivery, not about the decision, and leaving them stale
+        # would make the seed disagree with the table it describes.
+        decided = {r["raw_value"] for r in rows}
+        untouched: list[dict[str, str]] = []
+        for old in _existing_rows(path):
+            if old["raw_value"] in decided:
+                continue
+            old["tickets"] = str(labels.get(old["raw_value"], old.get("tickets") or 0))
+            untouched.append(old)
+        rows = sorted(rows + untouched, key=lambda r: r["raw_value"])
+        log.info("seed merge: %d newly decided, %d carried forward", len(decided), len(untouched))
+
     # encoding pinned to match the reader. `transform.load_category_map` and
     # `read_countersignatures` above both open with encoding="utf-8"; leaving the
     # writer on the platform default meant a machine with a non-UTF-8 locale could
@@ -419,21 +494,42 @@ def write_seed(run: ClassificationRun, labels: dict[str, int], path: Path | None
     return path
 
 
-def run(model: str | None = None) -> ClassificationRun:
-    """Full pass: code first, model on the remainder, seed written, run recorded."""
+def run(model: str | None = None, *, incremental: bool = True) -> ClassificationRun:
+    """Code first, model on the remainder, seed written, run recorded.
+
+    INCREMENTAL BY DEFAULT, and that default is what makes this runnable per
+    delivery. This pipeline ingests more than one CSV -- bronze is keyed on
+    (source_file, source_row) so a second file lands beside the first -- and each
+    delivery can invent spellings the seed has never decided. A full pass costs a
+    re-review of every row a human already approved, which is a good reason never
+    to run it; sending only `new_labels` costs zero tokens on a delivery that
+    introduced nothing, which is a good reason to run it every time.
+
+    `incremental=False` re-derives the whole map, which is the right thing after
+    the deterministic rule or the prompt changes -- those alter answers for labels
+    already in the seed, and only a full pass will notice.
+    """
     labels = load_labels_from_db()
     counts = dict(labels)
-    decided, undecided = split([v for v, _ in labels])
+    considered = new_labels(labels) if incremental else labels
 
+    if incremental and not considered:
+        log.info("no new labels: all %d are already decided in the seed", len(labels))
+        return ClassificationRun(decided_by_code={}, decided_by_model={})
+
+    decided, undecided = split([v for v, _ in considered])
     log.info(
-        "%d labels: %d decided by code, %d need the model (%.0f%%)",
-        len(labels), len(decided), len(undecided), 100 * len(undecided) / max(len(labels), 1),
+        "%d label(s) to decide%s: %d by code, %d need the model",
+        len(considered),
+        f" of {len(labels)} in this delivery" if incremental else "",
+        len(decided),
+        len(undecided),
     )
 
     result = classify([(v, counts[v]) for v in undecided], model=model)
     result.decided_by_code = decided
 
-    write_seed(result, counts)
+    write_seed(result, counts, merge=incremental)
     RUN_LOG.parent.mkdir(parents=True, exist_ok=True)
     RUN_LOG.write_text(
         json.dumps(

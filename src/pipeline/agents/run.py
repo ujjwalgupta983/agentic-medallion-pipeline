@@ -25,15 +25,26 @@ def main(argv: list[str] | None = None) -> int:
         help="write only what the deterministic rule decides; make no network call",
     )
     parser.add_argument("--model", default=None, help=f"override (default {DEFAULT_MODEL})")
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="re-classify every label, not just the ones the seed has never decided. "
+        "Needed after the deterministic rule or the prompt changes, since those move "
+        "answers for labels already in the seed.",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="  %(levelname)-7s %(message)s")
 
     labels = cat.load_labels_from_db()
     counts = dict(labels)
-    decided, undecided = cat.split([v for v, _ in labels])
+    pending = labels if args.full else cat.new_labels(labels)
+    decided, undecided = cat.split([v for v, _ in pending])
 
-    print(f"\n  {len(labels)} distinct categories")
+    print(f"\n  {len(labels)} distinct categories in bronze")
+    if not args.full:
+        print(f"    already decided : {len(labels) - len(pending):>3}  (in seeds/category_map.csv)")
+        print(f"    NEW this run    : {len(pending):>3}  <- all the model is asked about")
     print(f"    decided by code : {len(decided):>3}  ({sum(counts[v] for v in decided):,} tickets)")
     print(
         f"    needs the model : {len(undecided):>3}  "
@@ -56,7 +67,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        run = cat.run(model=args.model)
+        run = cat.run(model=args.model, incremental=not args.full)
     except LLMUnavailable as exc:
         print(f"\n  cannot reach a model: {exc}\n", file=sys.stderr)
         print("  `make agents-dry` writes the deterministic half without a key.\n", file=sys.stderr)

@@ -1,6 +1,6 @@
 # High-level design
 
-One CSV of 10,280 messy support tickets in; three queryable business views out. Two LLM agents sit
+One CSV of 10,280 messy support tickets in; three queryable business views out. Three LLM agents sit
 beside the pipeline rather than inside it.
 
 ```mermaid
@@ -16,14 +16,16 @@ flowchart LR
     B --> T --> S --> G
   end
 
-  subgraph off["THE AGENTS — make agents · run once, by a human"]
+  subgraph off["THE AGENTS — make agents · per delivery, by a human"]
     direction TB
-    A2["Semantic classification<br/>70 labels to 11 categories"]
+    A2["Semantic classification<br/>only labels the seed<br/>has never decided"]
     A1["Data quality<br/>profile in, rules out"]
+    A3["Drift triage<br/>picks tools, loops,<br/>remembers verdicts"]
     SEED["reviewed output<br/>committed to git"]
     EVAL["make eval<br/>scores the prompt against<br/>the reviewed seed<br/>offline, no key"]
     A2 --> SEED
     A1 --> SEED
+    A3 --> VERDICT["triage_verdicts<br/>its memory across runs"]
     SEED --> EVAL
   end
 
@@ -40,6 +42,19 @@ flowchart LR
   RUNS --> HEALTH
   G --> Q
 ```
+
+**They are not the same shape.** `categories` and `quality` each make one structured call: a
+deterministic step prepares the input, the model answers once, and a schema validates what comes
+back. `triage` works differently — it chooses among read-only tools, feeds each answer into its next
+decision, and keeps its conclusions in `public.triage_verdicts` so a recurrence is recognisable. One
+shape suits a bounded question with a known input; the other suits an open one where the next query
+depends on the last answer.
+
+The agents run **per delivery, not once**. `make agents` sends the model only the labels
+`seeds/category_map.csv` does not already decide, so a delivery that introduces no new spellings
+costs zero tokens and makes no network call — which is what makes it safe to run on every ingest.
+Detection is free and deterministic and happens inside `make run`; classification is the keyed,
+human-reviewed step and stays outside it.
 
 One column of the source is classified by an agent, and its seed is read through a gate:
 `transform.load_category_map` withholds a model-decided mapping below `CONFIDENCE_FLOOR` unless a

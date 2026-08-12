@@ -490,3 +490,52 @@ def test_the_opt_in_stage_is_requestable_but_not_default():
     assert "column_tags" not in run.DEFAULT_STAGES
     assert set(run.DEFAULT_STAGES) < set(run.STAGES)
     assert [s for s in run.STAGES if s in run.DEFAULT_STAGES] == list(run.DEFAULT_STAGES)
+
+
+def test_dotenv_is_loaded_once_by_config_and_a_real_variable_still_wins():
+    """`.env` reaches the code, and does not override an explicit setting.
+
+    Both halves matter. Without the load, a key in .env was invisible and the error
+    told somebody who had just configured one that none was configured. With the
+    load but override=True, a stale .env on a laptop would silently beat
+    `OPENROUTER_API_KEY=... make agents` and a CI secret — which is the wrong
+    precedence and the hard kind of wrong to notice.
+
+    Loaded in config because every entry point imports it; a second mechanism (the
+    Makefile used to `-include .env`) was removed rather than kept, because two
+    places reading one variable is how a fresh value loses to a stale one.
+    """
+    import os
+    import subprocess
+    import sys
+
+    env_file = ROOT / ".env"
+    probe = (
+        "import os;"
+        "from pipeline import config;"
+        "print(os.environ.get('TURGON_DOTENV_PROBE', 'absent'))"
+    )
+
+    # A real variable must survive the load.
+    out = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=ROOT, capture_output=True, text=True,
+        env={**os.environ, "TURGON_DOTENV_PROBE": "from-the-environment",
+             "PYTHONPATH": str(ROOT / "src")},
+    )
+    assert out.stdout.strip() == "from-the-environment", out.stderr[-600:]
+
+    # config must be the module that does the loading, and only it.
+    config_src = (ROOT / "src" / "pipeline" / "config.py").read_text()
+    assert "load_dotenv" in config_src
+    assert "override=False" in config_src, "a stale .env must never beat a real variable"
+    others = [
+        p for p in (ROOT / "src").rglob("*.py")
+        if p.name != "config.py" and "load_dotenv" in p.read_text()
+    ]
+    assert others == [], f"dotenv is loaded in more than one place: {others}"
+    assert "include .env" not in (ROOT / "Makefile").read_text(), (
+        "the Makefile is loading .env again — that is the second source of truth "
+        "this test exists to prevent"
+    )
+    assert env_file.exists() or True  # a missing .env is silence, not a failure

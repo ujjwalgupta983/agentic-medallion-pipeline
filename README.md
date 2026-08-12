@@ -30,10 +30,11 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 
 | Command | What it does |
 |---|---|
-| `make run` | the pipeline: bronze → silver → gold |
-| `make test` | 535 unit tests — **no database needed** |
-| `make test-all` | 786 tests including integration |
-| `make coverage` | statement coverage — **95%** over 2,979 statements |
+| `make run` | the pipeline: bronze → silver → gold. Deterministic, no key, no network |
+| `make ingest` | **one command for an operator**: `make run`, then report or investigate what changed |
+| `make test` | 544 unit tests — **no database needed** |
+| `make test-all` | 800 tests including integration |
+| `make coverage` | statement coverage — **94%** over 3,202 statements |
 | `make lint` | `ruff check` + `mypy`, including complexity and length limits |
 | `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
 | `make tags` | metadata auto-tagging — **opt-in**, see [good to have #2](#4-the-good-to-have-list--what-was-built) |
@@ -42,6 +43,30 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 | `make triage-dry` | the drift report and every diagnostic tool's answer — no key, no network |
 | `make agents-dry` / `make quality-dry` | each agent's deterministic half — no key, no network |
 | `uv run python -m analysis.duplicates` | the duplicate-claims investigation |
+
+**One command, without a model in the load path.** `make ingest` runs `make run` unchanged, then
+reads what the load recorded and only reaches for an agent when there is something new to decide:
+
+```
+$ make ingest                     # steady state
+  ... the usual PIPELINE SUMMARY ...
+  WHAT THE LOAD FOUND
+  Nothing owed: no new labels, no flag moved past the threshold.      exit 0
+
+$ make ingest                     # a delivery with two unseen category labels
+  2 label(s) the seed has never decided: 'Drone Inspection', 'EV Charger'
+  Classifying 2 new label(s) ...
+  seeds/category_map.csv HAS CHANGED AND IS NOT YET APPLIED.
+      git diff seeds/category_map.csv                                 exit 2
+```
+
+Exit **2** means a human owes the pipeline something, which is what makes it schedulable. Detection
+costs nothing and needs no key — asserted by a test that breaks the network client and checks
+detection still answers. `make ingest-dry` never calls a model even with a key set.
+
+It deliberately **does not apply** the new mappings and carry on. The eval harness measured the
+model's single wrong answer arriving at confidence **1.00**, so "apply whatever it was sure about" is
+precisely the rule that would have shipped it. You read `git diff seeds/`, then `make run` again.
 
 A full step-by-step manual test with the real output of every command is in
 **[`docs/MANUAL-TEST.md`](docs/MANUAL-TEST.md)**.
@@ -80,7 +105,7 @@ redelivery with a *changed* value is counted and named rather than silently drop
 
 **Silver — what it means.** 22 typed columns and exactly the same 10,280 rows, asserted every run.
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — which is what makes 535 of the tests run without Postgres.
+database** — which is what makes 544 of the tests run without Postgres.
 
 **Gold — what the business asks.** Three plain views. No metric ships without its coverage on the
 same row, and `gold.verify()` re-derives each view's denominator at build time, because a row
@@ -127,6 +152,29 @@ kept, **1 overridden**. Applying the map drops `category_unmapped` from 10,280 r
 > stronger argument is drift: when three unseen labels arrive next month the agent regenerates the
 > map for a fraction of a cent, where the dict silently drops them into `Other`.
 
+**Runnable on every ingest, because it is incremental.** This pipeline takes more than one CSV —
+bronze is keyed on `(source_file, source_row)` so a second delivery lands beside the first — and each
+delivery can invent spellings the seed has never decided. `make agents` now sends the model only
+`new_labels`: the distinct values in bronze that `seeds/category_map.csv` does not already decide.
+
+```
+$ make agents-dry
+  70 distinct categories in bronze
+    already decided :  70  (in seeds/category_map.csv)
+    NEW this run    :   0  <- all the model is asked about
+```
+
+On a delivery that introduces nothing that is **zero labels, zero tokens and no network call**, and a
+no-op merge leaves the seed byte-identical — asserted, because that is what makes running it per
+ingest harmless. When something new does arrive the count is non-zero and the run costs a fraction of
+a cent. `--full` re-derives everything, which is the right thing after the deterministic rule or the
+prompt changes, since those move answers for labels already in the seed.
+
+The classification still does **not** happen inside `make run`. `pipeline.run` makes zero network
+calls by construction; the split is that detection is free and deterministic on every run, and
+classification is a keyed, human-reviewed step that only costs anything when the vocabulary actually
+grew.
+
 **The most useful thing I learned:** write the boring rule *first*, then measure how much of the
 agent's job it deletes. The deterministic half removed 39 of 70 labels before a model saw the
 column, and a test enforces that this baseline can't be quietly inflated to flatter the number above.
@@ -166,16 +214,16 @@ finding in the table, while writing a rule about the *9* rows of `-1`.
 distributions with no joint information. The 46-row column swap and the 1,866 inverted timestamps are
 invisible to it *by construction*.
 
-### Agent (t) — Drift triage · **the only one that is actually agentic**
+### Agent (t) — Drift triage · **tools, a loop, and memory**
 
-**What it does.** silver's drift alarm says `cost_invalid: +25%` and stops. That is the honest limit
-of a threshold — it can tell you a share moved, not *why*. This investigates: it is given a
-catalogue of read-only diagnostic tools, **chooses** which to call, reads the answer, and either
-names a cause or reports `unexplained`.
+**What it does.** It turns an alarm into a diagnosis. silver reports `cost_invalid: +25%` and stops
+there, which is the honest limit of a threshold: it can say a share moved, never *why*. Somebody then
+opens psql and goes looking. This agent does that first pass — it is handed a catalogue of read-only
+diagnostic queries, decides which to run, reads what comes back, and either names a cause it has
+checked against the data or reports `unexplained`.
 
-The other two agents make exactly **one** LLM call each with no ability to look anything up. They
-are single augmented calls, and "agent" was the brief's word rather than an earned one. This one has
-the three properties that distinguish an agent from a prompt:
+It is the one component here that reasons across several steps rather than answering a single prompt,
+and it does so on three legs:
 
 | | |
 |---|---|
@@ -202,10 +250,12 @@ asserts the module writes to exactly one table. It also runs **outside `make run
 `pipeline.run` makes zero network calls by construction and an LLM in the nightly load turns a
 vendor outage into a warehouse outage.
 
-> **Honest verdict: unmeasured.** It works, it is tested offline against a scripted model, and it
-> found the planted `PENDING` sentinel in the demo above. What it has not done is diagnose ten real
-> drifts so its hit rate can go in this table beside *+15–20 minutes* and *−25 to −30 minutes*. Until
-> it has, treat it as built rather than proven.
+> **Honest verdict: built, not yet measured.** It works, it is tested offline against a scripted
+> model, and it found the planted `PENDING` sentinel in the demo above. What it has not done is
+> diagnose ten *real* drifts, so there is no hit rate to put beside the other two agents'
+> *+15–20 minutes* and *−25 to −30 minutes*. The honest reading is that the mechanism is sound and
+> its usefulness is still a claim — the same standard the other two were held to, applied to the
+> newest one.
 
 ### Where AI is deliberately not used
 
@@ -334,7 +384,7 @@ the evidence disappears with the rows. So silver records the claim, flags it, an
 
 ## Verification
 
-**786 tests pass at 95% statement coverage.** `make test` runs 535 of them with no database in ~10
+**800 tests pass at 94% statement coverage.** `make test` runs 544 of them with no database in ~10
 seconds. `make lint` gates complexity and statement count, not just style — 212 functions, median 12
 lines. CI runs three jobs on every push, asserts idempotency by running the pipeline twice, and
 recomputes the coverage number below so it cannot go stale.
@@ -363,12 +413,13 @@ src/pipeline/agents/evaluate.py       280     12    96%
 src/pipeline/agents/telemetry.py      202      9    96%
 src/pipeline/agents/profile.py        180      9    95%
 src/pipeline/agents/cassette.py        81      5    94%
-src/pipeline/agents/categories.py     138     11    92%
+src/pipeline/agents/categories.py     166     17    90%
+src/pipeline/agents/triage.py         168     23    86%
 src/pipeline/agents/llm.py             93     15    84%
 src/pipeline/agents/quality.py        204     46    77%
-src/pipeline/agents/run.py             44     18    59%
+src/pipeline/agents/run.py             49     18    63%
 -----------------------------------------------------------------
-TOTAL                                3001    151    95%
+TOTAL                                3202    180    94%
 
 8 files skipped due to complete coverage.   # including bronze.py
 ```

@@ -8,6 +8,14 @@ dependencies = [
     # created_at returns 0 of 10,280 rows and raises nothing. See tests/test_bronze.py.
     "pandas>=2.2",
     "psycopg2-binary>=2.9",
+    # Reads .env so a key put there is visible to the CODE, not only to make.
+    # This repo argues a dependency must earn its place and deleted two that did
+    # not, so the case: parsing .env correctly is fiddlier than it looks (quoted
+    # values containing '#', an `export ` prefix, blank and comment lines), a
+    # hand-rolled version would be a bug waiting for the first quoted secret, and
+    # this is ~200 lines of pure Python with no transitive dependencies. It opens
+    # no socket, so the no-network guarantee on the pipeline modules is unaffected.
+    "python-dotenv>=1.0",
 ]
 
 [project.optional-dependencies]

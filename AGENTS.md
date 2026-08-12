@@ -32,8 +32,8 @@ No API key is needed for anything you will normally do. Only `make agents`, `mak
 make lint        # ruff check, then mypy. Fail-fast: mypy does not run if ruff fails.
                  # Gates COMPLEXITY (C901) and statements (PLR0915), not just style —
                  # so a function that grows past the limit fails the build
-make test        # 535 unit tests, no database
-make test-all    # 786 tests
+make test        # 544 unit tests, no database
+make test-all    # 800 tests
 make coverage    # 95% statement coverage, if you want to check you did not drop it
 ```
 

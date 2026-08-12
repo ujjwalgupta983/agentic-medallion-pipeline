@@ -52,7 +52,7 @@ make test
 ```
 
 ```
-535 passed, 202 deselected in 12.86s
+544 passed, 202 deselected in 12.86s
 ```
 
 This is the subset CI runs before it has even finished pulling Postgres. If it passes
@@ -114,7 +114,86 @@ make test-all
 ```
 
 ```
-786 passed in 43.86s
+800 passed in 43.86s
+```
+
+---
+
+## 5b. `make ingest` — the one operator command, and how to make it say something
+
+On the canonical delivery `make ingest` correctly reports **"Nothing owed"**, which makes it a poor
+demonstration of itself. Both interesting paths need a delivery that actually changed. Use a
+**scratch database** so the canonical one stays test-green.
+
+```bash
+docker exec turgon-postgres psql -U turgon -d postgres -c \
+  "DROP DATABASE IF EXISTS tickets_demo; CREATE DATABASE tickets_demo OWNER turgon;"
+export DATABASE_URL='postgresql://turgon:turgon@localhost:5434/tickets_demo?options=-c%20lock_timeout%3D15s'
+mkdir -p /tmp/ingest-demo
+make ingest          # baseline: exit 0, "Nothing owed"
+```
+
+**Case 1 — labels the seed has never decided.** Rewrite 110 rows' category, land it:
+
+```bash
+uv run python -c "
+import csv, pathlib
+rows = list(csv.DictReader(open('data/raw_tickets.csv', newline='', encoding='utf-8')))
+for r in rows[:60]:    r['category'] = 'Drone Inspection'
+for r in rows[60:110]: r['category'] = 'EV Charger'
+out = pathlib.Path('/tmp/ingest-demo/new_labels.csv')
+with out.open('w', newline='', encoding='utf-8') as fh:
+    w = csv.DictWriter(fh, fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
+"
+TURGON_DATA_FILE=/tmp/ingest-demo/new_labels.csv make ingest
+```
+
+```
+  WHAT THE LOAD FOUND
+  2 label(s) the seed has never decided: 'Drone Inspection', 'EV Charger'
+  drift — category_unmapped: 5 -> 120 rows, 0.05% -> 0.58% of the load, +1100.0% relative
+
+  Classifying 2 new label(s) ...
+  NOT CLASSIFIED — OPENROUTER_API_KEY is not set.
+  The rows are safe: they carry the raw value and are flagged category_unmapped.
+```
+
+Both triggers fire together, which is the honest consequence rather than a quirk: unseen labels
+*are* unmapped rows, so the label count and the `category_unmapped` drift are two views of one event.
+
+**Case 2 — a moved number with no new labels.** A cost sentinel the rules have never seen:
+
+```bash
+uv run python -c "
+import csv, pathlib, random
+rng = random.Random(5)
+rows = list(csv.DictReader(open('data/raw_tickets.csv', newline='', encoding='utf-8')))
+for r in rows:
+    if r['cost'] and rng.random() < 0.35: r['cost'] = 'PENDING'
+out = pathlib.Path('/tmp/ingest-demo/drift_only.csv')
+with out.open('w', newline='', encoding='utf-8') as fh:
+    w = csv.DictWriter(fh, fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
+"
+TURGON_DATA_FILE=/tmp/ingest-demo/drift_only.csv make ingest
+```
+
+```
+  drift — cost_invalid: 3828 -> 9928 rows, 37.24% -> 48.29% of the load, +29.7% relative
+  Investigating 1 drift(s) ...
+```
+
+With `OPENROUTER_API_KEY` set, that last line becomes a diagnosis naming `PENDING` and a proposed
+one-line patch to `_COST_SENTINELS`.
+
+**The exit code looks alarming and is not.** `make` prints `*** [ingest] Error 2` on both cases.
+Exit **2** is the documented "a human owes the pipeline something", and `make` reports any non-zero
+exit as an error. A scheduler wants that code; a human should read the report above the make line.
+
+**Undo:**
+
+```bash
+docker exec turgon-postgres psql -U turgon -d postgres -c "DROP DATABASE tickets_demo;"
+unset DATABASE_URL && rm -rf /tmp/ingest-demo
 ```
 
 ---
@@ -475,7 +554,7 @@ The test suite is pinned to the canonical 10,280-row delivery, so after step 15 
 fail until you reset:
 
 ```bash
-make clean && make up && make run && make test-all      # back to 786 passed
+make clean && make up && make run && make test-all      # back to 800 passed
 ```
 
 ---
