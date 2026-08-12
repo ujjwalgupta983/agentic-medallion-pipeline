@@ -1,5 +1,5 @@
-.PHONY: up down run tags test test-all lint health agents agents-dry agent-cost clean eval \
-        eval-live eval-ablation
+.PHONY: up down run tags test test-all lint health agents agents-dry agent-cost quality \
+        quality-dry clean eval eval-live eval-ablation
 
 up:            ## start Postgres and wait for it to be healthy
 	docker compose up -d --wait
@@ -30,7 +30,7 @@ test-all:      ## unit + integration (needs `make up`)
 # the slow checker behind the fast one means it only ever runs on code the fast
 # one has vouched for. The cost of the ordering is measured and tiny —
 # `/usr/bin/time -p uv run ruff check .` is 0.03s warm, the same on `uv run mypy`
-# is 0.23s with a warm cache and 3.32s after `rm -rf .mypy_cache`, over 35 source
+# is 0.23s with a warm cache and 3.32s after `rm -rf .mypy_cache`, over 36 source
 # files — so a wasted local round trip costs a fifth of a second. Collect both
 # exit codes in a shell one-liner instead if a red CI run ever hides a type error
 # often enough to cost a push cycle; that would be the only shell logic in this
@@ -63,6 +63,16 @@ agents:        ## re-run the classification agent (needs OPENROUTER_API_KEY)
 
 agents-dry:    ## the deterministic half only — no key, no network
 	uv run python -m pipeline.agents.run --dry-run
+
+# The SECOND agent, which had no target at all until now: quality.py's own
+# docstring described the two targets it "wants" and neither existed, so the
+# data-quality agent was reachable only by knowing the module path. `make help`
+# and the README command table are where someone looks for what a repo can do.
+quality:       ## profile bronze and propose DQ rules (needs OPENROUTER_API_KEY)
+	uv run python -m pipeline.agents.quality
+
+quality-dry:   ## the profile only — no key, no network
+	uv run python -m pipeline.agents.quality --dry-run
 
 # The cost side of the review's "good to have" #7. Reads only committed artefacts
 # under agent_output/, so it needs `make up` and not a key — which is also its

@@ -7,3 +7,4 @@ uv.lock
 agent_output/*.log
 data/sample_*.csv
 agent_output/category_map.dry_run.csv
+agent_output/eval_live.json
