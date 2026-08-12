@@ -136,8 +136,8 @@ def complete(
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
             # OpenRouter asks for these so free-tier usage is attributable.
-            "HTTP-Referer": "https://github.com/ujjwalgupta983/assignment-turgon",
-            "X-Title": "assignment-turgon",
+            "HTTP-Referer": "https://github.com/ujjwalgupta983/agentic-medallion-pipeline",
+            "X-Title": "agentic-medallion-pipeline",
         },
     )
 

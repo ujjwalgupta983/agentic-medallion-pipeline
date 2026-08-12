@@ -1,5 +1,5 @@
 [project]
-name = "assignment-turgon"
+name = "agentic-medallion-pipeline"
 version = "0.1.0"
 description = "AI-assisted medallion pipeline over messy support tickets"
 requires-python = ">=3.12"

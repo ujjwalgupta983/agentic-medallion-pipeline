@@ -8,3 +8,9 @@ agent_output/*.log
 data/sample_*.csv
 agent_output/category_map.dry_run.csv
 agent_output/eval_live.json
+
+# The dataflow diagram's generator, deliberately not in the repo — the committed
+# GIF and PNG under docs/assets/ are what the README needs. Listed here rather
+# than merely left untracked so a stray `git add -A` cannot put it back. Delete
+# these four lines to land it.
+scripts/make_dataflow_gif.py
