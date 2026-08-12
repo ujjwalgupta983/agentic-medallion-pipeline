@@ -1,7 +1,9 @@
 -- SILVER — what it means. Idempotent: safe to apply on every run.
 --
 -- Kept in its own file rather than appended to schema.sql so the layers can be
--- applied, reviewed and reasoned about independently.
+-- applied, reviewed and reasoned about independently. Applied AFTER schema.sql,
+-- which is where public.pipeline_runs lives — the run_id foreign key below is
+-- the one dependency between the two files.
 --
 -- The CHECK constraints below are the validation layer, deliberately. Validation
 -- that lives in Python is validation somebody can forget to call: a new loader,
@@ -24,6 +26,21 @@ CREATE TABLE IF NOT EXISTS silver.tickets (
     source_file      TEXT        NOT NULL,
     source_row       INTEGER     NOT NULL,
     transformed_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    -- WHICH RUN wrote this row. transformed_at cannot answer that: this is a
+    -- full-refresh table, so `DEFAULT now()` gives all 10,280 rows one
+    -- timestamp, which identifies a time and not a run. With the id, lineage
+    -- reads end to end — gold view -> silver row -> run_id -> pipeline_runs ->
+    -- bronze row (source_file, source_row) -> the exact line of the exact file.
+    --
+    -- NULLable, because it must be: the column is added to existing databases by
+    -- the ALTER below and the rows already there predate it. The next load fills
+    -- every row, so NULL means "written before lineage was threaded through",
+    -- which is a fact worth being able to state.
+    --
+    -- The FK is what makes the id a key rather than a number: a run row cannot
+    -- be deleted out from under the rows that cite it.
+    run_id           BIGINT      REFERENCES public.pipeline_runs (run_id),
 
     -- NULLable: 22 rows carry a sentinel id ('N/A', 'NULL', ''). They are real
     -- tickets with a broken key, so the id is nulled and the row is kept. The
@@ -113,6 +130,24 @@ CREATE TABLE IF NOT EXISTS silver.tickets (
     CONSTRAINT quality_flags_not_null
         CHECK (quality_flags IS NOT NULL)
 );
+
+-- CREATE TABLE IF NOT EXISTS does NOT reconcile an existing table with the
+-- definition above — on any database that already holds silver.tickets the whole
+-- statement is skipped, column and all. So the one column added after this table
+-- first shipped needs its own idempotent migration, or it would exist on a fresh
+-- database and be silently missing on every database that matters.
+--
+-- Column ORDER therefore differs between a fresh load and a migrated one
+-- (ALTER appends). Nothing reads silver positionally — the loader names its
+-- columns and so does gold — so the two are interchangeable.
+ALTER TABLE silver.tickets
+    ADD COLUMN IF NOT EXISTS run_id BIGINT REFERENCES public.pipeline_runs (run_id);
+
+-- NO INDEX ON run_id, deliberately. This is a full-refresh table: every row
+-- carries the SAME run_id, so an index would be 10,280 entries pointing at the
+-- whole table and the planner would ignore it. "Which rows did that run touch"
+-- is answered by the id existing, not by an index on it. Flip condition: when
+-- silver becomes an incremental load and one table holds many runs.
 
 -- Analytical access paths. The flags index is a trigram-free prefix compromise:
 -- `quality_flags LIKE '%negative_duration%'` cannot use a btree, so the common

@@ -1,0 +1,62 @@
+{
+  "harness": "regression, not accuracy \u2014 see the module docstring",
+  "caveat": "the golden set is the agent's own reviewed output, so accuracy measures reproduction of an approved answer, not correctness",
+  "source": "replayed cassette (reconstructed)",
+  "golden": "tests/fixtures/category_golden.csv",
+  "variants": [
+    {
+      "variant": "baseline",
+      "prompt_version": 2,
+      "model": "google/gemma-4-26b-a4b-it:free",
+      "runs": 1,
+      "accuracy_mean": 0.9677,
+      "accuracy_stdev": 0.0,
+      "coverage_mean": 1.0,
+      "coverage_stdev": 0.0,
+      "format_compliance_mean": 1.0,
+      "format_compliance_stdev": 0.0,
+      "enum_violations_mean": 0.0,
+      "prompt_tokens_mean": 921.0,
+      "completion_tokens_mean": 770.0,
+      "seconds_mean": 42.8,
+      "repeats": [
+        {
+          "asked": 31,
+          "answered": 31,
+          "correct": 30,
+          "accuracy": 0.9677,
+          "coverage": 1.0,
+          "format_compliance": 1.0,
+          "entries": 31,
+          "native_keys": 31,
+          "rescued_by_key_aliases": 0,
+          "unreadable_keys": 0,
+          "enum_violations": 0,
+          "off_enum": [],
+          "misses": [
+            {
+              "raw_value": "DELETE ME",
+              "said": "UNKNOWN",
+              "golden": "TEST"
+            }
+          ],
+          "unanswered": [],
+          "unasked_entries": 0,
+          "confidence": {
+            "below_0.9": {
+              "n": 4,
+              "correct": 4
+            },
+            "at_or_above_0.9": {
+              "n": 27,
+              "correct": 26
+            }
+          },
+          "prompt_tokens": 921,
+          "completion_tokens": 770,
+          "seconds": 42.8
+        }
+      ]
+    }
+  ]
+}

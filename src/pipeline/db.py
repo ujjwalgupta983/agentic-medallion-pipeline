@@ -32,7 +32,12 @@ def apply_schema(conn: Connection) -> None:
 def run_stage(conn: Connection, stage: str) -> Iterator[dict[str, Any]]:
     """Record one pipeline stage in public.pipeline_runs.
 
-    Yields a dict the caller fills in with `rows_in` / `rows_out` / `detail`.
+    Yields a dict the caller fills in with `rows_in` / `rows_out` / `detail`,
+    already carrying the `run_id` of the row just minted. Handing the id out is
+    what lets lineage reach the DATA: a stage stamps it on the rows it writes,
+    so "which run produced this row" and "a bad deploy ran at 14:00, which rows
+    did it touch" are answerable by a join rather than by a timestamp guess.
+
     On an exception the row is marked failed and the exception re-raised — a
     stage that blew up must never be recorded as ok.
     """
@@ -45,7 +50,12 @@ def run_stage(conn: Connection, stage: str) -> Iterator[dict[str, Any]]:
         run_id = cur.fetchone()[0]
     conn.commit()
 
-    stats: dict[str, Any] = {"rows_in": None, "rows_out": None, "detail": None}
+    stats: dict[str, Any] = {
+        "run_id": run_id,
+        "rows_in": None,
+        "rows_out": None,
+        "detail": None,
+    }
     try:
         yield stats
     except Exception as exc:

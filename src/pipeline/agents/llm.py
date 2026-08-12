@@ -12,6 +12,10 @@ onto eleven categories is not a frontier-model task; a small free model is the
 right tool, and demonstrating that is better cost-thinking than reflexively
 reaching for the most capable thing available. The model is configurable, so the
 claim is testable rather than asserted.
+
+The one thing bolted on since is a record/replay seam, and it lives in
+cassette.py so this module stays the length it advertises. It is off unless a
+caller or the environment asks for it, so the live path below is unchanged.
 """
 
 from __future__ import annotations
@@ -24,6 +28,8 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
+
+from pipeline.agents import cassette as tapes
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +44,15 @@ API_URL = "https://openrouter.ai/api/v1/chat/completions"
 # compact JSON (173 completion tokens vs 368). See categories._KEY_ALIASES for
 # what the ones that don't honour it return instead.
 DEFAULT_MODEL = os.environ.get("OPENROUTER_MODEL", "google/gemma-4-26b-a4b-it:free")
+
+# The provider's default limit is neither documented nor stable, and a reply cut
+# off at it fails as a JSON parse error that names the wrong cause. So set it
+# ourselves. The longest output either agent asks for is the quality agent's 12
+# rules x 5 prose fields, measured at 1348 completion tokens in
+# agent_output/dq_rules.json; the classification agent's 70 labels cost 770. 4096
+# is 3x the larger of the two — headroom for a wordier model, still low enough
+# that a runaway reply stops rather than bills.
+DEFAULT_MAX_TOKENS = 4096
 
 
 class LLMUnavailable(RuntimeError):
@@ -69,13 +84,29 @@ def complete(
     schema: dict[str, Any] | None = None,
     model: str | None = None,
     timeout: int = 120,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    cassette: tapes.Cassette | None = None,
 ) -> Completion:
     """One chat completion. Returns the raw text plus what it cost.
 
     `schema` requests a JSON-schema-constrained response. Not every model honours
     it, which is why the caller still validates what comes back — a schema you
     asked for is not a schema you got.
+
+    `cassette` records or replays the call; None consults LLM_CASSETTE_MODE and
+    LLM_CASSETTE, and an unset environment means a normal live call. Replay never
+    reaches the network and never needs a key, which is what lets the eval harness
+    score a prompt version in CI. See cassette.py.
     """
+    tape = tapes.from_env() if cassette is None else cassette
+    model_id = model or DEFAULT_MODEL
+    cassette_key = tapes.key_for(model=model_id, system=system, prompt=prompt)
+
+    # Before the key check, and before anything constructs a Request: replaying is
+    # not "prefer the tape", it is "the network is not part of this call".
+    if tape is not None and tape.mode == tapes.REPLAY:
+        return Completion(**tape.read(cassette_key))
+
     key = os.environ.get("OPENROUTER_API_KEY")
     if not key:
         raise LLMUnavailable(
@@ -88,7 +119,7 @@ def complete(
     messages = ([{"role": "system", "content": system}] if system else []) + [
         {"role": "user", "content": prompt}
     ]
-    body: dict[str, Any] = {"model": model or DEFAULT_MODEL, "messages": messages}
+    body: dict[str, Any] = {"model": model_id, "messages": messages, "max_tokens": max_tokens}
     if schema is not None:
         body["response_format"] = {
             "type": "json_schema",
@@ -136,13 +167,34 @@ def complete(
         raise LLMUnavailable(f"unexpected response shape: {str(payload)[:300]}")
 
     usage = payload.get("usage") or {}
-    return Completion(
-        text=payload["choices"][0]["message"]["content"] or "",
-        model=payload.get("model", body["model"]),
-        prompt_tokens=usage.get("prompt_tokens", 0),
-        completion_tokens=usage.get("completion_tokens", 0),
-        seconds=elapsed,
-    )
+    choice = payload["choices"][0]
+
+    # Diagnose truncation here, where the cause is still visible. Left alone, a
+    # cut-off reply reaches extract_json and fails as "no JSON found in reply",
+    # which reads like a prompt-formatting problem and sends the next engineer to
+    # rewrite a prompt that was fine.
+    if choice.get("finish_reason") == "length":
+        raise LLMUnavailable(
+            f"reply truncated at max_tokens={max_tokens} "
+            f"({usage.get('completion_tokens', 0)} completion tokens) — the reply is "
+            f"incomplete, not malformed. Raise max_tokens or ask for less "
+            f"(the quality agent's --max-rules is the usual lever)."
+        )
+
+    fields = {
+        "text": choice["message"]["content"] or "",
+        "model": payload.get("model", model_id),
+        "prompt_tokens": usage.get("prompt_tokens", 0),
+        "completion_tokens": usage.get("completion_tokens", 0),
+        "seconds": elapsed,
+    }
+    if tape is not None and tape.mode == tapes.RECORD:
+        tape.write(
+            cassette_key,
+            fields,
+            request={"model": model_id, "system": system, "prompt": prompt},
+        )
+    return Completion(**fields)
 
 
 def extract_json(text: str) -> Any:

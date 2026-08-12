@@ -21,13 +21,13 @@ rather than returning an empty list that looks like a clean table.
 
 from __future__ import annotations
 
+import contextlib
 import json
 
 import pytest
 
-from pipeline.agents import llm
+from pipeline.agents import llm, prompts
 from pipeline.agents import profile as profiling
-from pipeline.agents import prompts
 from pipeline.agents import quality as dq
 from pipeline.config import SOURCE_COLUMNS
 
@@ -597,7 +597,7 @@ def test_the_real_profile_leaks_no_submitted_by_value():
     actually leaves the building."""
     from pipeline import db
 
-    with db.connect() as conn, conn.cursor() as cur:
+    with contextlib.closing(db.connect()) as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT DISTINCT submitted_by FROM bronze.tickets "
             "WHERE submitted_by <> '' LIMIT 40"

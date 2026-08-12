@@ -47,8 +47,10 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
-from pipeline.agents import llm, profile as profiling, prompts
+from pipeline.agents import llm, prompts
+from pipeline.agents import profile as profiling
 from pipeline.config import ROOT, SOURCE_COLUMNS
 
 log = logging.getLogger(__name__)
@@ -130,7 +132,9 @@ class Rejection:
 # The model call
 # --------------------------------------------------------------------------- #
 
-_SCHEMA = {
+# See categories._SCHEMA: annotated so callers can walk the nested literal
+# without mypy collapsing the values to object.
+_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "rules": {

@@ -37,6 +37,7 @@ parses plus a bare unix epoch, and the epoch is instantly visible as `#*10`
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import math
@@ -282,7 +283,9 @@ class ColumnProfile:
             f"total_missing={self.missing_rate:.1%}"
         )
         if self.sentinels:
-            spellings = " ".join(f"{v!r}={n}" for v, n in sorted(self.sentinels.items(), key=lambda kv: -kv[1]))
+            spellings = " ".join(
+                f"{v!r}={n}" for v, n in sorted(self.sentinels.items(), key=lambda kv: -kv[1])
+            )
             missing += f"\n  sentinels  : {spellings}"
         lines.append(missing)
 
@@ -496,7 +499,7 @@ def _stream_bronze(columns: Sequence[str]) -> Iterator[dict[str, str | None]]:
         raise ValueError(f"not bronze columns: {sorted(unknown)}")
 
     projection = ", ".join(columns)
-    with db.connect() as conn:
+    with contextlib.closing(db.connect()) as conn:
         with conn.cursor(name="dq_profile") as cur:
             cur.itersize = 5_000
             cur.execute(f"SELECT {projection} FROM bronze.tickets")

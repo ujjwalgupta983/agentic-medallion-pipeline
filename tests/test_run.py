@@ -222,6 +222,39 @@ def test_running_the_pipeline_twice_produces_identical_gold(idle):
 
 
 @integration
+def test_the_bronze_line_reports_content_drift_even_when_there_is_none(idle):
+    """A redelivered file that changed its mind about N rows has to be visible in
+    the summary a reviewer actually reads, not only in the log. Printed at zero
+    for the same reason `malformed` is: a counter that appears only when it fires
+    is a counter nobody knows to look for."""
+    report = run.run_pipeline(idle, ("bronze",))
+    assert "content_changed=0" in report.stages[0].detail
+
+
+@integration
+def test_a_run_stamps_its_id_on_the_rows_it_wrote(idle):
+    """P3 end to end: 'which run produced this row' becomes a join.
+
+    Scoped by watermark rather than by "the newest run" for the same reason
+    test_every_stage_is_recorded_in_the_run_log is: a concurrent `make run`
+    against the same dev database is normal use, not a fault.
+    """
+    with idle.cursor() as cur:
+        cur.execute("SELECT coalesce(max(run_id), 0) FROM public.pipeline_runs")
+        watermark = cur.fetchone()[0]
+
+    assert run.run_pipeline(idle).ok
+
+    with idle.cursor() as cur:
+        cur.execute(
+            "SELECT DISTINCT r.stage, r.status, s.run_id > %s FROM silver.tickets s "
+            "JOIN public.pipeline_runs r ON r.run_id = s.run_id",
+            (watermark,),
+        )
+        assert cur.fetchall() == [("silver", "ok", True)]
+
+
+@integration
 @pytest.mark.parametrize("stage", run.STAGES)
 def test_a_single_stage_runs_alone(idle, stage):
     report = run.run_pipeline(idle, (stage,))

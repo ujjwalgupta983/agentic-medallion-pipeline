@@ -27,7 +27,7 @@ import csv
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -125,7 +125,7 @@ def parse_timestamp(value: str | None) -> datetime | None:
         return None
 
     if _EPOCH_RE.match(text):
-        return datetime.fromtimestamp(int(text), tz=timezone.utc).replace(tzinfo=None)
+        return datetime.fromtimestamp(int(text), tz=UTC).replace(tzinfo=None)
 
     for fmt in TIMESTAMP_FORMATS:
         try:
@@ -678,12 +678,21 @@ def transform(frame: pd.DataFrame, category_map: dict[str, str] | None = None) -
             f"longer being recognised — check TIMESTAMP_FORMATS against the source."
         )
 
+    # Split once rather than once per flag: the comprehension below runs 11
+    # times, one per FLAG_VOCABULARY entry, and each was re-splitting all 10,280
+    # rows. Same counts, one pass.
+    split_flags = out["quality_flags"].str.split(FLAG_SEP)
     flag_counts = {
-        flag: int(out["quality_flags"].str.split(FLAG_SEP).apply(lambda fs: flag in fs).sum())
+        # B023 is a false positive here. Late binding only bites when the
+        # closure outlives the iteration; `.apply` consumes this lambda before
+        # `flag` is rebound, so every count is taken against its own flag.
+        flag: int(split_flags.apply(lambda fs: flag in fs).sum())  # noqa: B023
         for flag in sorted(FLAG_VOCABULARY)
     }
 
-    log.info("transform: %d rows in, %d rows out, %d created_at parsed", len(frame), len(out), parsed)
+    log.info(
+        "transform: %d rows in, %d rows out, %d created_at parsed", len(frame), len(out), parsed
+    )
     return TransformResult(frame=out, rows_in=len(frame), flag_counts=flag_counts)
 
 

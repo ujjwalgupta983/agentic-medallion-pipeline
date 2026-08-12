@@ -4,7 +4,8 @@
 Two LLM agents sit *beside* the pipeline rather than inside it, so `make run` makes zero network
 calls and costs nothing.
 
-Every number in this README was measured against `data/raw_tickets.csv`. None are estimates.
+Every number in this README was measured against `data/raw_tickets.csv`, or is a recorded figure
+from a real agent run and named as one. None are estimates.
 
 ---
 
@@ -12,28 +13,38 @@ Every number in this README was measured against `data/raw_tickets.csv`. None ar
 
 ```bash
 docker compose up -d --wait     # Postgres 16 on host port 5434
-make run                        # bronze -> silver -> gold, ~1.2s
+make run                        # bronze -> silver -> gold, ~1.4s
 ```
 
-That's it. No API key, no network.
+That's it. No API key, no network. The run below is the median of 5 steady-state runs (total
+1.28–1.54s), not the fastest:
 
 ```
   stage   status       rows in   rows out  seconds
-  bronze  ok            10,280          0     0.39
-  silver  ok            10,280     10,280     0.80
-  gold    ok            10,259      3,413     0.03
+  bronze  ok            10,280          0     0.46
+      inserted=0 already_present=10280 malformed=0 content_changed=0 table_total=10280
+  silver  ok            10,280     10,280     0.86
+      flagged=8161 clean=2119
+  gold    ok            10,259      3,413     0.04
+      ops_scorecard=3150 sla_performance=72 cost_by_building=191
   grain gate: bronze 10,280 == silver 10,280  OK
-  total:      1.22s
+  total:      1.36s
 ```
 
 | Command | What it does |
 |---|---|
-| `make test` | 363 unit tests — **no database needed** |
-| `make test-all` | 482 tests including integration |
+| `make test` | 423 unit tests — **no database needed** |
+| `make test-all` | 556 tests including integration |
+| `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
 | `make agents` | re-runs the LLM agents (needs `OPENROUTER_API_KEY`) |
 | `make agents-dry` | the deterministic half only — no key, no network |
+| `make eval-live` / `make eval-ablation` | re-score against the live model, or A/B the ablations (needs a key) |
 | `uv run python -m analysis.duplicates` | the duplicate-claims investigation |
 | `uv run python -m pipeline.run --stage silver` | one stage |
+
+CI (`.github/workflows/ci.yml`) runs both test jobs and `make eval` on every push, and
+asserts idempotency by running the pipeline twice and checking the second run inserted
+nothing. No job reads a secret, because nothing that runs there needs one.
 
 ---
 
@@ -46,7 +57,7 @@ flowchart LR
   subgraph pipe["THE PIPELINE — make run · no API key · no network"]
     direction LR
     B["BRONZE<br/>what arrived<br/><br/>JSONB, keyed by name<br/>nothing cast or trimmed"]
-    S["SILVER<br/>what it means<br/><br/>21 typed columns<br/>bad field blanked and flagged"]
+    S["SILVER<br/>what it means<br/><br/>22 typed columns<br/>bad field blanked and flagged"]
     G["GOLD<br/>what is asked<br/><br/>3 views, each with<br/>its own denominator"]
     B --> S --> G
   end
@@ -56,8 +67,10 @@ flowchart LR
     A2["Semantic classification<br/>70 labels to 11 categories"]
     A1["Data quality<br/>profile in, rules out"]
     SEED["reviewed output<br/>committed to git"]
+    EVAL["make eval<br/>scores the prompt against<br/>the reviewed seed"]
     A2 --> SEED
     A1 --> SEED
+    SEED --> EVAL
   end
 
   Q["a question you can<br/>actually answer"]
@@ -90,22 +103,48 @@ numeric dtype that turns the `sla_hours` sentinel `999` into `999.0`. `dtype=str
 keep_default_na=False` fixes both — which is exactly the point, because it's a flag someone can
 forget. The stdlib reader has no coercion to disable.
 
-**Lineage:** `source_file`, `source_row`, `ingested_at`, `row_hash`, plus a `content_hash`.
-Idempotent via `ON CONFLICT (source_file, source_row) DO NOTHING` — a second run inserts 0 rows.
+**Lineage:** `source_file`, `source_row`, `ingested_at`, `run_id`, `row_hash`, plus a
+`content_hash`. Idempotent via `ON CONFLICT (source_file, source_row) DO NOTHING` — a second run
+inserts 0 rows. `run_id` names the run that *landed* the row and is never rewritten, so a re-run
+leaves it pointing at the run that actually wrote the data rather than the last one to read the
+file.
 
 > The brief asks for a row hash "for dedup tracking". **On this file it finds nothing** — 10,280
 > rows, 10,280 distinct hashes. That zero is asserted in a test and reported here rather than left
 > to imply it caught something. The real duplicates are declared in prose, and they turn out not to
 > be duplicates at all — see §4.
 
+**The hash has a second job, and it is the one that matters.** `DO NOTHING` makes a re-run a
+no-op — but it would also make a *corrected* redelivery a no-op, silently. If line 4,211 comes
+back next week with `cost` changed from `''` to `99999.99`, the natural key conflicts and the
+correction is thrown away without a word. So every conflicting line is probed against its stored
+`row_hash` before the insert, differences are counted into `content_changed`, and the first 20
+affected line numbers are named in a warning. The row is still **not** overwritten — bronze holds
+what arrived, and republishing a correction means loading it as a new `source_file` version, which
+is a decision rather than a default. `content_changed=` prints on the bronze line even at zero,
+because a counter that appears only when it fires is a counter nobody knows to look for.
+
+Measured cost, on the steady-state re-ingest where every one of the 10,280 rows conflicts and the
+probe therefore does its most work: **median 0.059s** over 7 runs of the six batches, against a
+bronze stage that medians **0.43s**. Six PK-indexed probes to stop losing facts.
+
 ### Silver — what it means
 
-21 typed columns and **exactly the same 10,280 rows**, asserted every run. One rule governs
+22 typed columns and **exactly the same 10,280 rows**, asserted every run. One rule governs
 everything: **a bad field is blanked and named in `quality_flags`; the row survives.** A ticket with
 an unparseable date still counts in cost totals.
 
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — that's what makes every rule testable without Postgres.
+database** — that's what makes every rule testable without Postgres. Two of the 22 columns are not
+its business: `transformed_at` and `run_id` are properties of the *write*, attached at the write.
+
+**Lineage reaches the row, not just the file.** `silver.tickets.run_id` is a foreign key to
+`public.pipeline_runs`, so the chain reads end to end — gold view → silver row → `run_id` →
+`pipeline_runs` → bronze row → the exact line of the exact file. `transformed_at` cannot answer
+this and never could: silver is a full refresh, so `DEFAULT now()` gives all 10,280 rows one
+timestamp, which identifies a *time*, not a *run*. There is deliberately no index on it — every row
+in a full refresh carries the same value, so the planner would ignore one. The flip condition is
+silver becoming incremental, at which point one table holds many runs.
 
 | Rule | Rows | Why |
 |---|---:|---|
@@ -323,6 +362,70 @@ zero enum violations** — valid JSON using the model's own field names (`value`
 prompt: `nemotron-3-super-120b` and `gemma-4-26b` honoured it; `gpt-oss-20b` ignored it entirely.
 The silent-zero failure mode is the part worth remembering.
 
+**A truncated reply is not a malformed one.** `llm.complete` sends an explicit `max_tokens` and
+raises on `finish_reason == "length"`, naming truncation. Left unchecked, a reply cut off at the
+provider's undocumented default surfaces from `extract_json` as *"no JSON found in reply"*, which
+reads like a prompt bug and sends the next engineer to rewrite a prompt that was fine. The default
+of 4,096 is 3× the longest output either agent has ever produced (1,348 completion tokens, the
+quality agent's 12 rules), and a test asserts it clears twice that.
+
+### Evaluating the agent — `make eval`
+
+**Read the caveat before the number.** This is a **regression harness first and an accuracy harness
+second**, and it prints that on every run rather than burying it here. The golden set is
+`tests/fixtures/category_golden.csv`, a frozen copy of `seeds/category_map.csv` — which *is this
+agent's own output*, after a human reviewed it and overrode one row. So a score means "this prompt
+still reproduces what we approved", not "this prompt is right". **A prompt that shares the model's
+blind spots scores 100%.**
+
+That said, it is the difference between changing a prompt on faith and changing it on evidence.
+`make eval` runs offline in 0.5s — no key, no network, so it runs in CI. Real output, with the
+`+/-` stdev columns trimmed because a replay repeats identically and they are 0 by construction:
+
+```
+  baseline  (prompt v2, google/gemma-4-26b-a4b-it:free)
+    accuracy         :  96.8%   (30 of 31)
+    coverage         : 100.0%   answered / asked — the silent-zero detector
+    format compliance: 100.0%   parsed without the _KEY_ALIASES rescue
+    enum violations  : 0.0 per run
+    cost             : 921 in / 770 out tokens, 42.8s
+    confidence calibration — does 'below 0.9 means review me' work?
+      below 0.9      : 4/4 correct   100.0%
+      0.9 and above  : 26/27 correct  96.3%
+    MISS: 'DELETE ME' -> UNKNOWN, golden says TEST
+```
+
+**Coverage is the metric that earns its place**, not accuracy. It is what catches the silent zero
+described above — a reply that is valid JSON, parses cleanly, violates no enum, and yields zero
+usable rows. Accuracy alone reports that as 0% and tells you nothing about why.
+
+**The one real finding so far: confidence is not a review filter.** The prompt instructs the model
+to set confidence below 0.9 on anything a reasonable person could disagree about, so a human looks
+there first. The sub-0.9 answers were **4/4 correct**; the single error arrived at **full
+confidence**. The instruction works — it just marks debatable-but-correct values, which is not the
+same as marking the wrong ones. Nothing short of scoring the split would have shown that.
+
+**Two more limits, stated because they bound what the numbers mean:**
+
+- **The offline tape is reconstructed, not captured.** The original run committed its output and a
+  summary but never the raw reply, so `--reconstruct` rebuilds the reply from the golden CSV (the
+  file's own `_PROVENANCE` header lists field by field what is a record and what is an inference).
+  Offline accuracy of 30/31 is therefore close to true by construction — the miss survives only
+  because the human left `HUMAN OVERRIDE: model said UNKNOWN` in the reason column. What the
+  offline run genuinely exercises is the parse path, coverage, format compliance, and that the
+  harness still catches the planted miss. `make eval-live` is what produces numbers about a model.
+- **There is no v1 to A/B against** — the prompt arrived at v2. So the experiment is ablation
+  instead, which tests the specific claims the prompt makes about itself:
+  `prompts/classify_categories_ablation_no_escape_hatches.md` and `..._no_confidence.md` each remove
+  exactly one element v2 says is load-bearing. **Neither has been run** — they need a key, and
+  `make eval` reports them as `NOT SCORED: no recorded reply`, never as 0%, because an unrun variant
+  reported as a low score would be a lie about the prompt.
+
+The replay seam (`agents/cassette.py`) is opt-in in both directions: a replay *cannot* reach
+`urlopen` rather than merely preferring the tape, and a stale `LLM_CASSETTE` in a shell cannot
+quietly serve recorded answers to what was meant to be a live run. An edited prompt is a loud miss,
+not a stale answer — which is the property the whole harness rests on.
+
 ---
 
 ## 3. What changes at 100× — measured, not guessed
@@ -342,8 +445,8 @@ flat at 100×.
 Note the contrast: **descriptions grow near-linearly.** Any agent built on that column would scale
 badly, which is worth knowing before someone proposes one.
 
-**Timings today:** bronze 0.39s, silver 0.80s. Naive 100× projection: ~40s and ~80s. **A two-minute
-run for a million rows. Nothing breaks.**
+**Timings today** (median of 5 steady-state runs): bronze 0.43s, silver 0.86s. Naive 100×
+projection: ~43s and ~86s. **A two-minute run for a million rows. Nothing breaks.**
 
 **What actually breaks, in order:**
 
@@ -425,11 +528,30 @@ per-row LLM classification (~$3 here, ~$300 at 100×, for a worse non-determinis
 incremental loading (designed above, not built — shipping logic that can't be stress-tested is
 speculative complexity) · a star schema.
 
-**Known gaps, stated rather than hidden:** no scored eval harness (agent accuracy is hand-checked
-and reported, which works for one engineer and one run); entity extraction from descriptions is cut
-though the brief's agent (c) bullet names it; `assigned_to` gets no canonicalisation — and it looks
-like a *second* fabricated signal, since PestPro Services (a pest vendor) holds 1,001 tickets of
-which only ~84 are pest-related.
+**Known gaps, stated rather than hidden.** In rough order of how much they would bother me:
+
+- **The eval harness measures reproduction, not correctness.** Its golden set is the agent's own
+  reviewed output, so it cannot tell you the agent is right — only that a prompt change did not move
+  it. Closing that needs 70 rows classified independently of the model: about an hour, and the one
+  thing that would make those numbers mean what they look like they mean.
+- **The two ablation prompts have never been run.** They exist, `make eval-ablation` scores them,
+  and nobody has spent the key. So "the escape hatches and the confidence instruction are
+  load-bearing" is still a claim the prompt makes about itself.
+- **`ruff` and `mypy` are configured and clean but nothing runs them.** No `make lint`, no lint job
+  in CI. Discipline plus configuration, minus enforcement.
+- **Silver still reads the whole table into memory** — `fetchall()` into a DataFrame, ~9 MB here and
+  the first thing that breaks at scale (see §3). Deliberate; the fix is a loop change, not a rewrite.
+- **Human-in-the-loop is a convention, not a gate.** `decided_by` and the pull request record who
+  approved what, but nothing in `load_category_map` refuses a low-confidence model row.
+- **~40 comments hard-code counts from this one delivery** ("4,505 rows", "43.8%"). The moment a
+  second file lands they become confidently wrong. The repo does this right in exactly one place —
+  `MIN_CREATED_AT_PARSED` is a measurement that fails loudly — and has not generalised it.
+- Entity extraction from descriptions is cut though the brief's agent (c) bullet names it;
+  `assigned_to` gets no canonicalisation — and it looks like a *second* fabricated signal, since
+  PestPro Services (a pest vendor) holds 1,001 tickets of which only ~84 are pest-related.
+
+A full critical review of this repository, including the findings above and what was done about
+each, is in [`docs/REVIEW.md`](docs/REVIEW.md).
 
 ---
 
@@ -446,10 +568,15 @@ src/pipeline/silver.py        load + the grain invariant
 src/pipeline/gold.py          view application + verification
 src/pipeline/run.py           the single entrypoint = the DAG
 src/pipeline/agents/          profiler, two agents, OpenRouter client, prompt loader
-prompts/*.md                  the prompts, versioned and reviewable
+src/pipeline/agents/evaluate.py   the eval harness — regression first, accuracy second
+src/pipeline/agents/cassette.py   record/replay, so `make eval` needs no key
+prompts/*.md                  the prompts, versioned and reviewable — v2 plus two ablations
 seeds/category_map.csv        70 rows: 39 code, 30 model, 1 human — decided_by is recorded
 analysis/duplicates.py        the investigation above
-tests/                        482 tests
+tests/fixtures/               the frozen golden set and the replay cassette, with a README
+                              explaining exactly which parts of it are records
+.github/workflows/ci.yml      two jobs; the second asserts idempotency by running twice
+tests/                        556 tests
 ```
 
-**482 tests pass.** `make test` runs 363 of them with no database.
+**556 tests pass.** `make test` runs 423 of them with no database, in 9 seconds.

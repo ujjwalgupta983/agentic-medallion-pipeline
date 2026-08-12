@@ -177,6 +177,14 @@ def test_null_building_is_refused(conn, loaded, probe):
         _insert(conn, building=None)
 
 
+def test_a_run_id_with_no_run_behind_it_is_refused(conn, loaded, probe):
+    """The foreign key is what makes run_id a key rather than a number: lineage
+    that points at a run nobody recorded is worse than no lineage, because it
+    reads as an answer."""
+    with pytest.raises(psycopg2.errors.ForeignKeyViolation):
+        _insert(conn, run_id=-1)
+
+
 # --------------------------------------------------------------------------- #
 # NULL survives the round trip as NULL
 # --------------------------------------------------------------------------- #
@@ -306,6 +314,84 @@ def test_lineage_points_back_to_bronze(conn, loaded):
             "WHERE source_file IS NULL OR source_row IS NULL OR transformed_at IS NULL"
         )
         assert cur.fetchone()[0] == 0
+
+
+def test_every_row_names_the_run_that_wrote_it(conn, loaded):
+    """`transformed_at` cannot answer this and never could: silver is a full
+    refresh, so `DEFAULT now()` gives all 10,280 rows one timestamp. That
+    identifies a time, not a run — two loads a second apart are indistinguishable
+    and a re-load of the same data is indistinguishable from a bad deploy."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FILTER (WHERE run_id IS NULL), count(DISTINCT run_id) "
+            "FROM silver.tickets"
+        )
+        missing, runs = cur.fetchone()
+    assert missing == 0
+    assert runs == 1, "a full refresh is exactly one run"
+    assert loaded.run_id is not None
+
+
+def test_the_run_id_joins_to_a_real_pipeline_run(conn, loaded):
+    """The join the whole feature is for. Anything else is a number in a column."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT DISTINCT r.stage, r.status FROM silver.tickets s "
+            "JOIN public.pipeline_runs r ON r.run_id = s.run_id"
+        )
+        assert cur.fetchall() == [("silver", "ok")]
+
+
+def test_lineage_reads_end_to_end(conn, loaded):
+    """silver row -> run_id -> pipeline_runs -> bronze row -> source file + line.
+
+    Asserted as a count over the whole table rather than on one row: a chain that
+    holds for 10,279 of 10,280 rows is a broken chain, and the one it drops is
+    the row somebody is chasing.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT count(*)
+            FROM silver.tickets s
+            JOIN public.pipeline_runs r ON r.run_id = s.run_id AND r.stage = 'silver'
+            JOIN bronze.tickets b USING (source_file, source_row)
+            WHERE b.source_file IS NOT NULL AND b.source_row IS NOT NULL
+            """
+        )
+        assert cur.fetchone()[0] == EXPECTED_ROWS
+
+
+def test_the_column_reaches_a_database_that_already_existed(conn, loaded):
+    """The migration hazard, made to bite.
+
+    `CREATE TABLE IF NOT EXISTS` skips the WHOLE statement when the table is
+    there, so a column added to that definition lands on a fresh database and
+    silently nowhere else — tests green, reviewer's database missing the column.
+    Simulated by dropping it from a table that exists and re-applying the file.
+    """
+    with conn.cursor() as cur:
+        cur.execute("ALTER TABLE silver.tickets DROP COLUMN run_id")
+    conn.commit()
+
+    silver.apply_schema(conn)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT count(*) FROM information_schema.columns WHERE table_schema='silver' "
+            "AND table_name='tickets' AND column_name='run_id'"
+        )
+        assert cur.fetchone()[0] == 1, "IF NOT EXISTS DDL did not reach an existing table"
+        # The foreign key has to come back with it, or the column is a number again.
+        cur.execute(
+            "SELECT count(*) FROM information_schema.table_constraints "
+            "WHERE table_schema='silver' AND table_name='tickets' "
+            "AND constraint_type='FOREIGN KEY'"
+        )
+        assert cur.fetchone()[0] == 1
+
+    # The dropped column took its values with it; a reload puts them back.
+    assert silver.load(conn).rows_out == EXPECTED_ROWS
 
 
 def test_run_was_logged(conn, loaded):

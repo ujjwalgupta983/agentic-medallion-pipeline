@@ -1,0 +1,149 @@
+name: CI
+
+# Two jobs, deliberately. `unit` is the 423 database-free tests in ~9s, so a
+# broken transform is reported before the runner has finished pulling Postgres.
+# `full` is everything, and is the only place the idempotency claim is checked.
+# They run in parallel rather than gated on one another: the fast job exists to
+# arrive early, not to save runner minutes.
+
+on:
+  push:
+  pull_request:
+
+# No step in this workflow reads a secret, and none may. The pipeline makes zero
+# network calls by construction (see the pipeline.run docstring), and the only
+# agent target here is the offline evaluator, which replays a committed cassette.
+# `make agents`, `make eval-live` and `make eval-ablation` need OPENROUTER_API_KEY
+# and are therefore not runnable here — that is the design, not a gap.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: unit tests (no database)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      # uv.lock is gitignored, so this resolves fresh on every run — which is
+      # also the point at which a dependency that drifted past its floor shows up.
+      # --all-extras because pytest lives in the `dev` optional-dependency group.
+      - name: install (Python 3.12, per requires-python)
+        run: uv sync --all-extras --python 3.12
+
+      - name: unit tests
+        run: make test
+
+      # Offline: replays a committed cassette, no key, no network. It is in the
+      # fast job because it needs no database.
+      - name: agent evaluation (replayed cassette)
+        run: make eval
+
+  full:
+    name: full suite + idempotency (Postgres)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        # Matches docker-compose.yml: same image, same user/password/database, so
+        # a failure here reproduces locally with `make up` and nothing else.
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: turgon
+          POSTGRES_PASSWORD: turgon
+          POSTGRES_DB: tickets
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U turgon -d tickets"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+
+    env:
+      # MUST be set explicitly. config.DATABASE_URL defaults to port 5434, which is
+      # docker-compose's host port and is nothing at all on a runner. Getting this
+      # wrong does not fail the job: tests/conftest.py SKIPS integration tests when
+      # Postgres is unreachable, so a bad URL silently turns this job into a slower
+      # copy of the fast one and still reports green. The `bronze -> silver -> gold`
+      # step below is the guard — it connects with this same URL and exits non-zero
+      # if it cannot, so a wrong URL fails loudly before pytest gets to skip.
+      #
+      # lock_timeout is carried over from the default in config.py: it turns a
+      # cross-connection lock wait into a legible error after 15s instead of a job
+      # that hangs until the 20-minute timeout and reads as an infrastructure fault.
+      DATABASE_URL: postgresql://turgon:turgon@localhost:5432/tickets?options=-c%20lock_timeout%3D15s
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: install (Python 3.12, per requires-python)
+        run: uv sync --all-extras --python 3.12
+
+      - name: bronze -> silver -> gold
+        run: |
+          set -euo pipefail
+          make run | tee "$RUNNER_TEMP/first-run.log"
+
+      # The step this workflow exists for. Idempotency is the central claim of
+      # this pipeline — bronze's natural key (source_file, source_row) is what
+      # makes a re-run a no-op — and until now it was a claim in a docstring.
+      # It runs before the test suite, on a database that only the pipeline has
+      # touched, so the numbers below mean what they say.
+      - name: idempotency — a second full run must insert nothing
+        run: |
+          set -euo pipefail
+          make run | tee "$RUNNER_TEMP/second-run.log"
+
+          # The bronze detail line: "inserted=N already_present=N malformed=N ...".
+          field() {
+            awk -v key="$2" '{
+              for (i = 1; i <= NF; i++) {
+                split($i, kv, "=")
+                if (kv[1] == key) { print kv[2]; exit }
+              }
+            }' "$1"
+          }
+
+          fail() {
+            echo "::error title=Idempotency broken::$1"
+            echo "----- first run -----";  cat "$RUNNER_TEMP/first-run.log"
+            echo "----- second run -----"; cat "$RUNNER_TEMP/second-run.log"
+            exit 1
+          }
+
+          first_inserted=$(field "$RUNNER_TEMP/first-run.log" inserted)
+          inserted=$(field "$RUNNER_TEMP/second-run.log" inserted)
+          present=$(field "$RUNNER_TEMP/second-run.log" already_present)
+          changed=$(field "$RUNNER_TEMP/second-run.log" content_changed)
+
+          [ -n "$inserted" ] || fail "the second run's summary has no bronze detail line, so there is nothing to check"
+
+          [ "$inserted" = "0" ] || fail "the second run inserted $inserted bronze rows. Re-running the same file must insert none: ON CONFLICT on (source_file, source_row) is what makes a re-run a no-op, so a non-zero count means that key stopped conflicting and every re-run now duplicates the load."
+
+          # inserted=0 on its own is also what an empty CSV produces. This is the
+          # difference between "nothing was inserted" and "nothing NEEDED inserting".
+          [ "$present" = "$first_inserted" ] || fail "the second run recognised $present rows as already present, but the first run inserted $first_inserted. The two runs did not read the same rows, so inserted=0 proves nothing."
+
+          [ "$changed" = "0" ] || fail "$changed rows hashed differently on a second read of an unchanged file. The row hash is computed over SOURCE_COLUMNS in file order, so a moving hash means ingest is not deterministic and every drift report after this is noise."
+
+          grep -qE 'grain gate: .*OK$' "$RUNNER_TEMP/second-run.log" || fail "the grain gate did not pass on the second run: bronze and silver disagree on how many rows exist, so gold was not rebuilt."
+
+          echo "idempotent: second run inserted 0, recognised $present rows already present, content_changed=0, grain gate OK"
+
+      - name: full suite (unit + integration)
+        run: make test-all

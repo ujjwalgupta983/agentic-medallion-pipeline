@@ -137,7 +137,7 @@ def parse_claim(note: str | None) -> int | None:
 
 def mentions_claim(note: str | None) -> bool:
     """Does this note assert a duplicate, whether or not a number can be parsed?"""
-    return bool(note) and _CLAIM_MENTION_RE.search(note) is not None
+    return note is not None and _CLAIM_MENTION_RE.search(note) is not None
 
 
 def tokenise(text: str | None) -> frozenset[str]:

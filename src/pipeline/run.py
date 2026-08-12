@@ -130,11 +130,15 @@ def _n(value: int | None) -> str:
 def _bronze(conn: Connection) -> tuple[int, int, str]:
     """Ingest the CSV. Re-running inserts nothing: the natural key conflicts."""
     result = bronze.ingest(conn)
+    # content_changed is printed even when it is 0, like malformed: on the run
+    # that matters it is the only number on this line that moved, and a counter
+    # that appears only when it fires is a counter nobody knows to look for.
     return (
         result.rows_read,
         result.rows_inserted,
         f"inserted={result.rows_inserted} already_present={result.rows_skipped} "
-        f"malformed={result.malformed} table_total={bronze.count(conn)}",
+        f"malformed={result.malformed} content_changed={result.content_changed} "
+        f"table_total={bronze.count(conn)}",
     )
 
 

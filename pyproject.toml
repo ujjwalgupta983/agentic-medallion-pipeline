@@ -8,12 +8,10 @@ dependencies = [
     # created_at returns 0 of 10,280 rows and raises nothing. See tests/test_bronze.py.
     "pandas>=2.2",
     "psycopg2-binary>=2.9",
-    "pydantic>=2.9",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
-agents = ["anthropic>=0.40"]
+dev = ["pytest>=8.0", "ruff>=0.16", "mypy>=1.11"]
 
 [build-system]
 requires = ["hatchling"]
@@ -28,3 +26,54 @@ testpaths = ["tests"]
 # under src/ — it is a standalone report, not part of the pipeline package.
 pythonpath = ["src", "."]
 markers = ["integration: needs a running Postgres (deselect with '-m \"not integration\"')"]
+
+[tool.ruff]
+target-version = "py312"
+# Measured, not chosen. Across 11,533 lines the hand-wrapped width dies out at
+# 100: 217 lines sit above 88, but only 10 ever passed 100 (all rewrapped here).
+# 88 would recast that much deliberate layout as error; 100 matches the code.
+line-length = 100
+
+[tool.ruff.lint]
+# A useful spine rather than a maximal one: pyflakes (F) and pycodestyle (E, W)
+# for real defects and layout, isort (I) for import order, bugbear (B) for the
+# traps that are legal Python but almost never intended, comprehensions (C4),
+# and pyupgrade (UP) to keep the 3.12 floor honest.
+select = ["F", "E", "W", "I", "B", "C4", "UP"]
+ignore = [
+    # Every zip() here already has equal-length operands: bronze.py and
+    # duplicates.py guard explicitly (a field-count mismatch is diverted to the
+    # malformed branch; len(xs) != len(ys) returns early), and profile.py and
+    # test_bronze.py zip a column list against a row SELECTed from that same
+    # list. strict=True would raise instead of truncate on a branch that cannot
+    # be reached; strict=False would assert an intent to truncate that none of
+    # them has.
+    "B905",
+    # UP042 wants StrEnum for Action and Severity. Both are read through .value
+    # everywhere they are serialised, so the output would not move today — but
+    # the base class is what decides str() and f-string text ("Action.FLAG" on
+    # a str/Enum mixin, "FLAG" on StrEnum), and those values reach the reviewed
+    # agent artefacts and the JSON schema sent to the model. Not a change worth
+    # making to satisfy a linter.
+    "UP042",
+]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src", "tests", "analysis"]
+# Deliberately not strict. pandas and psycopg2 are untyped here (see the
+# override below), so every frame and cursor is Any and `--strict` would demand
+# annotations on hundreds of expressions nobody can usefully type. These four
+# catch mistakes that survive that gap: a cast that does nothing, a `type:
+# ignore` that has stopped suppressing anything, a branch that falls off the end
+# without returning, and a `= None` default silently widening a parameter.
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_no_return = true
+no_implicit_optional = true
+
+[[tool.mypy.overrides]]
+# pandas ships stubs only via the separate pandas-stubs package and psycopg2's
+# are third-party; neither is a dependency here, so the imports are untyped.
+module = ["pandas.*", "psycopg2.*"]
+ignore_missing_imports = true

@@ -101,7 +101,10 @@ def test_the_views_are_plain_views_not_materialized(conn, built):
     until somebody forgot to refresh.
     """
     kinds = dict(
-        fetch(conn, "SELECT relname, relkind FROM pg_class WHERE relnamespace = 'gold'::regnamespace")
+        fetch(
+            conn,
+            "SELECT relname, relkind FROM pg_class WHERE relnamespace = 'gold'::regnamespace",
+        )
     )
     assert set(kinds) == set(gold.GOLD_VIEWS)
     assert set(kinds.values()) == {"v"}

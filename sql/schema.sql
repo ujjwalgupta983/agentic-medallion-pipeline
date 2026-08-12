@@ -36,8 +36,11 @@ CREATE SCHEMA IF NOT EXISTS gold;
 -- columns that drifted in — which is exactly when you should be paying attention.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS bronze.raw_tickets (
-    -- Where the row came from: source_file, source_row, ingested_at, row_hash,
-    -- the ORDERED header (see below), field_count, and any drift observed.
+    -- Where the row came from: source_file, source_row, ingested_at, run_id,
+    -- row_hash, the ORDERED header (see below), field_count, and any drift
+    -- observed. run_id names the pipeline run that LANDED the row and is never
+    -- rewritten, so a re-run of the same file leaves it pointing at the run that
+    -- actually wrote the data rather than the last one to have read the file.
     record_metadata JSONB NOT NULL,
 
     -- The row itself: column name -> raw string. Nothing cast, nothing trimmed.
@@ -54,6 +57,12 @@ CREATE TABLE IF NOT EXISTS bronze.raw_tickets (
     -- a corrected row redelivered at the same line number would INSERT as new
     -- instead of conflicting, silently defeating the drift detection the hash
     -- exists for. ON CONFLICT on this key is what makes a re-run a no-op.
+    --
+    -- That detection has a consumer: `bronze.ingest` compares the incoming
+    -- row_hash against the stored one for every conflicting line, counts the
+    -- differences and names them. The row is still not overwritten — this layer
+    -- holds what arrived — but a corrected redelivery is reported rather than
+    -- dropped in silence, which is the only way a no-op can lose a fact.
     PRIMARY KEY (source_file, source_row)
 );
 
@@ -101,7 +110,12 @@ SELECT
     record_content  ->> 'assigned_to'                AS assigned_to,
     record_content  ->> 'resolution_notes'           AS resolution_notes,
     record_content  ->> 'cost'                       AS cost,
-    record_content  ->> 'sla_hours'                  AS sla_hours
+    record_content  ->> 'sla_hours'                  AS sla_hours,
+    -- Last, not next to ingested_at where it belongs, because CREATE OR REPLACE
+    -- VIEW can only APPEND columns — putting it in the middle would fail on
+    -- every database that already has this view, which is exactly the databases
+    -- that matter. Joins to public.pipeline_runs: which run landed this row.
+    (record_metadata ->> 'run_id')::bigint           AS run_id
 FROM bronze.raw_tickets;
 
 -- ---------------------------------------------------------------------------
