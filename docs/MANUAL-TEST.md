@@ -10,7 +10,7 @@ loads a 50,000-row delivery, after which the suite will no longer pass until you
 that is expected, and the reset is one command.
 
 ```bash
-git clone <repo> && cd assignment-turgon
+git clone <repo> && cd agentic-medallion-pipeline
 uv sync --all-extras --python 3.12
 ```
 
@@ -52,7 +52,7 @@ make test
 ```
 
 ```
-490 passed, 202 deselected in 11.42s
+491 passed, 202 deselected in 12.86s
 ```
 
 This is the subset CI runs before it has even finished pulling Postgres. If it passes
@@ -115,7 +115,7 @@ make test-all
 ```
 
 ```
-692 passed in 43.86s
+693 passed in 43.86s
 ```
 
 ---
@@ -469,7 +469,7 @@ The test suite is pinned to the canonical 10,280-row delivery, so after step 15 
 fail until you reset:
 
 ```bash
-make clean && make up && make run && make test-all      # back to 692 passed
+make clean && make up && make run && make test-all      # back to 693 passed
 ```
 
 ---

@@ -60,7 +60,7 @@ from analysis.duplicates import NEAR_GAP
 from pipeline import transform as tf
 from pipeline.agents import llm
 from pipeline.agents import profile as dq
-from pipeline.config import EXPECTED_ROWS, ROOT, SOURCE_COLUMNS
+from pipeline.config import DATA_FILE, EXPECTED_ROWS, ROOT, SOURCE_COLUMNS
 
 AGENT_OUTPUT = ROOT / "agent_output"
 SEED_FILE = ROOT / "seeds" / "category_map.csv"
@@ -866,4 +866,54 @@ def test_the_sla_caveat_is_still_4604_hours_against_a_24_hour_target(conn):
     assert int(median_hours) / float(median_target) == pytest.approx(192, abs=1), (
         "sql/gold.sql, point 4 above gold.sla_performance: 'resolution_vs_target makes it "
         f"one number: ~192x over' — measured {int(median_hours) / float(median_target):.0f}x"
+    )
+
+
+def test_the_vocabulary_growth_curve_the_readme_extrapolates_from_still_holds():
+    """README section 3 rests its whole agent-cost argument on this curve.
+
+    "100x the rows gave 2.1x the categories" is the sentence that licenses
+    "agent cost is effectively flat at 100x", and from there the extrapolation
+    to ~180-200 categories at 1M rows. It is the only claim in that section
+    that is a measurement rather than a projection, so it is the one worth
+    pinning; everything downstream of it is arithmetic.
+
+    Counted over the FIRST n rows of the file rather than a random sample,
+    because that is what the README's table says and because a sample would
+    make the number move between runs. Non-blank, also as stated there: the
+    empty string is not a label anyone would send to a model. That definition
+    went unwritten until it was checked, and the counts including the blank
+    (115 and 4,616) differ by exactly one at the full file -- which is how a
+    correct number becomes a wrong one when somebody re-measures it later
+    under the other reading.
+
+    Reads the CSV rather than the table: this is a property of the delivery as
+    it arrived, and silver has already repaired 46 swapped categories by the
+    time it reaches the database.
+    """
+    rows = list(csv.DictReader(DATA_FILE.open(newline="", encoding="utf-8")))
+    assert len(rows) == EXPECTED_ROWS
+
+    def distinct_non_blank(column: str, upto: int) -> int:
+        return len({r[column].strip() for r in rows[:upto] if r[column].strip()})
+
+    expected = {102: (54, 90), 1_028: (76, 786), EXPECTED_ROWS: (114, 4_615)}
+    for upto, (categories, descriptions) in expected.items():
+        assert distinct_non_blank("category", upto) == categories, (
+            f"README section 3, vocabulary growth table: {categories} distinct non-blank "
+            f"categories in the first {upto:,} rows — measured "
+            f"{distinct_non_blank('category', upto)}"
+        )
+        assert distinct_non_blank("description", upto) == descriptions, (
+            f"README section 3, vocabulary growth table: {descriptions} distinct non-blank "
+            f"descriptions in the first {upto:,} rows — measured "
+            f"{distinct_non_blank('description', upto)}"
+        )
+
+    # The claim the table exists to support, restated as the ratio the README
+    # quotes. Asserted separately because the table could stay correct while
+    # somebody rounds this sentence wrong.
+    ratio = distinct_non_blank("category", EXPECTED_ROWS) / distinct_non_blank("category", 102)
+    assert ratio == pytest.approx(2.1, abs=0.05), (
+        f"README section 3: '100x the rows gave 2.1x the categories' — measured {ratio:.2f}x"
     )
