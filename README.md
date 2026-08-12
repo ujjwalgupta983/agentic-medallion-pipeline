@@ -31,8 +31,8 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 | Command | What it does |
 |---|---|
 | `make run` | the pipeline: bronze → silver → gold |
-| `make test` | 494 unit tests — **no database needed** |
-| `make test-all` | 696 tests including integration |
+| `make test` | 526 unit tests — **no database needed** |
+| `make test-all` | 767 tests including integration |
 | `make coverage` | statement coverage — **95%** over 2,979 statements |
 | `make lint` | `ruff check` + `mypy`, including complexity and length limits |
 | `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
@@ -79,7 +79,7 @@ redelivery with a *changed* value is counted and named rather than silently drop
 
 **Silver — what it means.** 22 typed columns and exactly the same 10,280 rows, asserted every run.
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — which is what makes 494 of the tests run without Postgres.
+database** — which is what makes 526 of the tests run without Postgres.
 
 **Gold — what the business asks.** Three plain views. No metric ships without its coverage on the
 same row, and `gold.verify()` re-derives each view's denominator at build time, because a row
@@ -292,30 +292,43 @@ the evidence disappears with the rows. So silver records the claim, flags it, an
 
 ## Verification
 
-**696 tests pass at 95% statement coverage.** `make test` runs 494 of them with no database in ~10
-seconds. `make lint` gates complexity and statement count, not just style — 203 functions, median 12
+**767 tests pass at 95% statement coverage.** `make test` runs 526 of them with no database in ~10
+seconds. `make lint` gates complexity and statement count, not just style — 212 functions, median 12
 lines. CI runs three jobs on every push, asserts idempotency by running the pipeline twice, and
 recomputes the coverage number below so it cannot go stale.
+
+Two suites do more than pin what the pipeline already produced.
+**[`tests/test_hostile_inputs.py`](tests/test_hostile_inputs.py)** runs 26 deliberately hostile
+deliveries end to end — overflowing costs, a 200 KB field, a NUL byte, an empty file — and asserts
+after each that the load committed, the grain held and gold still covered its population. It found
+four bugs, including one where a single `1e309` in a cost column aborted the whole load and took
+10,280 good rows with it. **[`tests/test_accuracy_oracle.py`](tests/test_accuracy_oracle.py)** is an
+*accuracy* check rather than a regression one: it generates a delivery whose correct answer is known
+by construction and compares gold against arithmetic done in the test. It found a rule that counted
+any unrecognised resolution note as **resolved**, silently inflating the headline number — a bug no
+pinned figure could ever have caught, because every pinned figure already contained it.
 
 ```
 $ make coverage
 Name                                Stmts   Miss  Cover
-src/pipeline/bronze.py                169      1    99%
-src/pipeline/silver.py                169      2    99%
-src/pipeline/transform.py             249      4    98%
+src/pipeline/silver.py                169      1    99%
+analysis/duplicates.py                634     13    98%
+src/pipeline/agents/prompts.py         44      1    98%
 src/pipeline/column_tags.py           197      4    98%
+src/pipeline/transform.py             264      4    98%
 src/pipeline/gold.py                   91      3    97%
-src/pipeline/agents/telemetry.py      202      9    96%
 src/pipeline/agents/evaluate.py       280     12    96%
+src/pipeline/agents/telemetry.py      202      9    96%
 src/pipeline/agents/profile.py        180      9    95%
 src/pipeline/agents/cassette.py        81      5    94%
 src/pipeline/agents/categories.py     138     11    92%
 src/pipeline/agents/llm.py             93     15    84%
 src/pipeline/agents/quality.py        204     46    77%
 src/pipeline/agents/run.py             44     18    59%
-analysis/duplicates.py                634     13    98%
 -----------------------------------------------------------------
-TOTAL                                2984    153    95%
+TOTAL                                3001    151    95%
+
+8 files skipped due to complete coverage.   # including bronze.py
 ```
 
 **The three lowest numbers are the honest ones and they are all the same fact:** `agents/run.py`

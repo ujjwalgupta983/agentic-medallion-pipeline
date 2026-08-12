@@ -145,7 +145,15 @@ def verify(conn: Connection) -> tuple[dict[str, int], dict[str, int]]:
 
     for view in GOLD_VIEWS:
         rows = view_row_count(conn, view)
-        if rows == 0:
+        # `expected > 0` matters. An empty view over a NON-empty population is the
+        # failure this guard exists for — a lost join, a filter that swallowed
+        # everything — and it looks exactly like a quiet week. But an empty view
+        # over an EMPTY population is arithmetic: a delivery of only test rows, or a
+        # header with no data, legitimately produces nothing to group. Without this
+        # clause the pipeline could not process an empty delivery at all; it aborted
+        # claiming the views were broken while its own message reported 0 non-test
+        # rows, which is the guard contradicting itself in the same sentence.
+        if rows == 0 and expected > 0:
             raise AssertionError(
                 f"gold.{view} returned 0 rows. A gold view with no rows is not an "
                 f"empty business, it is a broken view — silver holds {expected} "

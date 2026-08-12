@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -59,6 +60,7 @@ FLAG_VOCABULARY: frozenset[str] = frozenset(
         "category_unmapped",  # no canonical mapping available for this raw value
         "category_swap_repaired",  # category/description were transposed at source
         "unverified_dup_claim",  # note claims a duplicate; nothing has checked it
+        "resolution_note_unrecognised",  # note matches neither resolution vocabulary
     }
 )
 
@@ -189,6 +191,28 @@ def resolution_hours(created: datetime | None, resolved: datetime | None) -> flo
 
 _COST_SENTINELS = frozenset({"", "N/A", "TBD", "error", "NULL"})
 
+# WHAT SILVER CAN ACTUALLY STORE. `cost_usd` is NUMERIC(12, 2) in sql/silver.sql:
+# twelve significant digits, two after the point, so 9,999,999,999.99 is the
+# ceiling. This constant exists because `ok=True` from a parser here has to mean
+# "silver can store this", and until it did, it did not: `float()` happily returns
+# `inf` for '1e309' and 1e40 for forty nines, parse_cost called both valid, and
+# Postgres then aborted the ENTIRE load on one row with `numeric field overflow`.
+#
+# That is the worst failure this module can have. The rule the whole transform is
+# built on is that a bad field is blanked and NAMED in quality_flags while the row
+# survives; a value that kills the transaction instead takes 10,280 good rows with
+# it, and the flag that exists to catch exactly this — cost_invalid — never fired
+# because the parser had already declared the value fine.
+#
+# Kept in sync with the DDL by test_the_cost_ceiling_matches_the_column_that_stores_it,
+# which reads NUMERIC(12, 2) out of sql/silver.sql rather than trusting this line.
+MAX_COST_USD = 9_999_999_999.99
+
+# Same argument, different column: `dup_claim_target` is INTEGER, so a claim
+# citing a ticket number above 2,147,483,647 is unstorable. The note is still
+# real, so the CLAIM is still flagged — only the unusable number is dropped.
+MAX_DUP_CLAIM_TARGET = 2_147_483_647
+
 
 def parse_cost(value: str | None) -> tuple[float | None, bool]:
     """Return (cost, ok). `ok` is False when the value was unusable.
@@ -213,7 +237,12 @@ def parse_cost(value: str | None) -> tuple[float | None, bool]:
         amount = float(cleaned)
     except ValueError:
         return None, False
-    if amount < 0:
+    # isfinite before the comparisons, because inf and nan make them lie: `nan < 0`
+    # is False and `nan > MAX` is False, so a NaN would slip through every bound
+    # and reach the INSERT. It also used to reach silver as a SQL NULL with no
+    # flag at all, because _to_sql_value converts it — a silent null, which is the
+    # one outcome this pipeline is written to prevent.
+    if not math.isfinite(amount) or amount < 0 or amount > MAX_COST_USD:
         return None, False
     return amount, True
 
@@ -360,6 +389,29 @@ _UNRESOLVED_RE = re.compile(
     r"temporary fix|scheduled for|parts on order|could not be reproduced",
     re.IGNORECASE,
 )
+
+# THE POSITIVE HALF, and the reason it exists rather than a catch-all returning True.
+#
+# Rule 3 used to be `return not _UNRESOLVED_RE.search(note)`: anything that was not
+# a duplicate and did not match those four phrases was RESOLVED. On this file that
+# is correct — the 4,678 rows it covers collapse to 32 templates and every one of
+# them says so ('fixed', 'done', 'Completed. Took #.# hours on site.', 'Resolved by
+# X', 'Resolved. Root cause: Y'). But it was correct by DEFAULT, not by match, and
+# the default flatters: a delivery whose technicians write 'Pending vendor' or
+# 'Awaiting parts' would have had every one of those tickets counted as resolved,
+# silently inflating the headline number this pipeline exists to publish honestly.
+# Found by running the pipeline over a generated delivery with a different note
+# vocabulary and checking gold against known truth.
+#
+# Measured before changing anything: this pattern matches 4,678 of the 4,678
+# catch-all rows (100.0%) and 0 of the 3,204 unresolved ones, so the two
+# vocabularies are disjoint here and every published figure is unchanged. What
+# changes is the failure mode — an unfamiliar note is now `resolution_note_unrecognised`
+# and is_resolved NULL, which is the honest answer and a countable one.
+_RESOLVED_RE = re.compile(
+    r"\b(fixed|done|completed|resolved|replaced|repaired|cleaned|dispatched)\b",
+    re.IGNORECASE,
+)
 _DUP_TARGET_RE = re.compile(r"duplicate of ticket #(\d+)", re.IGNORECASE)
 
 
@@ -374,8 +426,32 @@ def classify_resolution(note: str | None) -> bool | None:
         return None
     if _DUPLICATE_RE.search(note):  # 823 — closed as a duplicate, NOT fixed
         return False
-    # 3,204 are explicitly still open; the remaining 4,678 read as resolved.
-    return not _UNRESOLVED_RE.search(note)
+    if _UNRESOLVED_RE.search(note):  # 3,204 — explicitly still open
+        return False
+    if _RESOLVED_RE.search(note):  # 4,678 — explicitly finished
+        return True
+    # Neither vocabulary knows this note. NULL, not True: "we cannot read this"
+    # and "it is fixed" are different facts, and only one of them belongs in a
+    # resolution rate. Flagged as resolution_note_unrecognised by transform_row,
+    # so a new source's unfamiliar templates arrive as a COUNT rather than as
+    # silent additions to the resolved column.
+    return None
+
+
+def claims_duplicate(note: str | None) -> bool:
+    """Does this note ASSERT a duplicate, naming a ticket number?
+
+    Separate from parse_dup_target on purpose. The flag must not depend on whether
+    the number fits the column: bounding parse_dup_target to INTEGER silently
+    stopped `unverified_dup_claim` firing on an out-of-range citation, so a hostile
+    or corrupt ticket number would have made the claim disappear from the data
+    rather than merely lose its pointer. Caught by
+    test_an_unstorable_dup_target_drops_the_number_and_keeps_the_claim.
+
+    Uses the same regex as the parser, so the population is identical to the one
+    that yields a target on well-formed input — 823 rows on this file, unchanged.
+    """
+    return note is not None and _DUP_TARGET_RE.search(note) is not None
 
 
 def parse_dup_target(note: str | None) -> int | None:
@@ -389,7 +465,14 @@ def parse_dup_target(note: str | None) -> int | None:
     if not note:
         return None
     match = _DUP_TARGET_RE.search(note)
-    return int(match.group(1)) if match else None
+    if match is None:
+        return None
+    target = int(match.group(1))
+    # Above what INTEGER holds the number is unstorable, and returning it anyway
+    # would abort the whole load on one row. Dropping only the number is the right
+    # loss: `unverified_dup_claim` still fires — the claim is what matters and it
+    # is still recorded — while an unusable pointer becomes NULL rather than fatal.
+    return target if target <= MAX_DUP_CLAIM_TARGET else None
 
 
 # --------------------------------------------------------------------------- #
@@ -727,8 +810,13 @@ def transform_row(raw: dict[str, str], category_map: dict[str, str]) -> dict[str
     note = raw.get("resolution_notes") or ""
     is_resolved = classify_resolution(note)
     dup_target = parse_dup_target(note)
-    if dup_target is not None:
+    # Flagged on the CLAIM, not on the pointer — see claims_duplicate.
+    if claims_duplicate(note):
         flags.add("unverified_dup_claim")
+    # A non-blank note that neither vocabulary recognises. Blank stays unflagged:
+    # "we were not told" is not a data-quality problem, it is an open ticket.
+    if note.strip() and is_resolved is None:
+        flags.add("resolution_note_unrecognised")
 
     return {
         "source_file": raw.get("source_file"),

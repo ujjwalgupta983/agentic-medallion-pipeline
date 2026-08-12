@@ -67,6 +67,20 @@ _HASH_SEP = "\x1f"
 # it is a denial of service on the reader. The count is always exact.
 _CHANGED_LOG_CAP = 20
 
+# csv.field_size_limit defaults to 131,072 characters — a Python default nobody
+# here chose. One oversized field raises `_csv.Error: field larger than field
+# limit` from inside the reader and aborts the WHOLE delivery, taking every good
+# row with it. The longest field in the real file is 107 characters, so the default
+# is nowhere near binding today; "nowhere near binding today" is how a limit
+# becomes an outage the first time somebody pastes a stack trace into a ticket.
+#
+# 1 MB is chosen rather than inherited: four orders of magnitude of headroom over
+# the real data, and still bounded, because a flush holds page_size rows in memory
+# at once and an unbounded field would let one row set that budget. Above the cap
+# the load still fails — it just fails naming the cap instead of a magic number.
+MAX_FIELD_CHARS = 1_000_000
+csv.field_size_limit(MAX_FIELD_CHARS)
+
 
 class EmptyDelivery(RuntimeError):
     """The file has no header line, so there is nothing to key rows by."""
