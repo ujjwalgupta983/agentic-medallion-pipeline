@@ -926,3 +926,25 @@ def test_the_health_view_renders_as_a_table_and_shows_absent_numbers_as_gaps(con
     line = next(row for row in fresh.splitlines() if row.startswith(f"  {stage}"))
     # stage, last, runs, fail, rate, rows out, delta, p50, p90
     assert line.split() == [stage, "ok", "1", "0", "0.0000", "1", "-", "1.00", "1.00"]
+
+
+@pytest.mark.integration
+def test_an_empty_population_produces_empty_views_rather_than_a_failed_verify(conn):
+    """A delivery of only test rows is arithmetic, not a broken view.
+
+    verify() raises when a view returns 0 rows, because an empty view over a real
+    population is a lost join and looks exactly like a quiet week. But over an
+    EMPTY population it is correct: nothing to group. Without the `expected > 0`
+    clause the pipeline could not process an empty delivery at all -- it aborted
+    claiming the views were broken while its own message reported 0 non-test rows,
+    the guard contradicting itself in one sentence. Found by fuzzing.
+    """
+    with synthetic_runs(conn, "empty_pop"):
+        with conn.cursor() as cur:
+            cur.execute("UPDATE silver.tickets SET is_test_row = TRUE")
+        assert gold.business_row_count(conn) == 0
+
+        view_rows, covered = gold.verify(conn)
+        assert set(view_rows) == set(gold.GOLD_VIEWS)
+        assert all(n == 0 for n in view_rows.values()), view_rows
+        assert all(n == 0 for n in covered.values()), covered

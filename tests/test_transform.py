@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import re
 from datetime import UTC, date, datetime
 
 import pandas as pd
@@ -1292,3 +1293,84 @@ def test_pandas_format_mixed_silently_drops_every_epoch(raw_rows):
     assert len(epochs) == 501
     assert mixed[epochs.index].isna().all(), "format='mixed' dropped every epoch"
     assert epochs.map(tf.parse_timestamp).notna().all()
+
+
+# --------------------------------------------------------------------------- #
+# Storage bounds — a parser's `ok=True` must mean "silver can store this"
+#
+# Found by fuzzing the pipeline with hostile CSVs rather than by reading the code.
+# Before these, parse_cost called '1e309' (which float() renders as inf) and forty
+# nines valid, handed them to the INSERT, and Postgres aborted the ENTIRE silver
+# load with `numeric field overflow`. One row killed 10,280 good ones, and
+# cost_invalid -- the flag that exists for exactly this -- never fired, because the
+# parser had already declared the value fine.
+# --------------------------------------------------------------------------- #
+
+
+def _numeric_precision_scale(column: str) -> tuple[int, int]:
+    """Read NUMERIC(p, s) for a column straight out of sql/silver.sql."""
+    ddl = (ROOT / "sql" / "silver.sql").read_text()
+    match = re.search(rf"^\s*{column}\s+NUMERIC\((\d+),\s*(\d+)\)", ddl, re.MULTILINE)
+    assert match, f"{column} is not a NUMERIC(p, s) column in sql/silver.sql any more"
+    return int(match.group(1)), int(match.group(2))
+
+
+def test_the_cost_ceiling_matches_the_column_that_stores_it():
+    """MAX_COST_USD is derived from the DDL, not remembered alongside it.
+
+    Reads NUMERIC(p, s) out of sql/silver.sql and recomputes the largest storable
+    value. If somebody widens the column, this fails and points at the constant;
+    if somebody narrows it, this fails before a load does.
+    """
+    precision, scale = _numeric_precision_scale("cost_usd")
+    largest = float(10 ** (precision - scale)) - float(10**-scale)
+    assert largest == tf.MAX_COST_USD, (
+        f"cost_usd is NUMERIC({precision}, {scale}), so the ceiling is {largest}, "
+        f"but MAX_COST_USD is {tf.MAX_COST_USD}"
+    )
+
+
+def test_a_cost_too_large_for_the_column_is_flagged_rather_than_fatal():
+    """The exact ceiling is valid; one cent past it is cost_invalid, not a crash."""
+    assert tf.parse_cost("9999999999.99") == (9_999_999_999.99, True)
+    assert tf.parse_cost("10000000000.00") == (None, False)
+    assert tf.parse_cost("1e10") == (None, False)
+    assert tf.parse_cost("9" * 40 + ".99") == (None, False)
+
+
+@pytest.mark.parametrize("text", ["inf", "-inf", "Infinity", "1e309", "nan", "NaN", "-nan"])
+def test_infinity_and_nan_are_never_a_valid_cost(text):
+    """float() parses all of these. Two of them then defeat every bound.
+
+    `nan < 0` is False and `nan > MAX` is False, so a NaN satisfies any range check
+    written without isfinite. It used to reach silver as a SQL NULL with NO flag,
+    because silver._to_sql_value converts it -- a silent null, which is the single
+    outcome this pipeline is written to prevent.
+    """
+    assert tf.parse_cost(text) == (None, False)
+
+
+def test_the_dup_target_ceiling_is_what_integer_can_hold():
+    """dup_claim_target is INTEGER in sql/silver.sql; 2^31-1 is the ceiling."""
+    ddl = (ROOT / "sql" / "silver.sql").read_text()
+    assert re.search(r"^\s*dup_claim_target\s+INTEGER", ddl, re.MULTILINE), (
+        "dup_claim_target is no longer INTEGER — MAX_DUP_CLAIM_TARGET must follow it"
+    )
+    assert tf.MAX_DUP_CLAIM_TARGET == 2**31 - 1
+
+
+def test_an_unstorable_dup_target_drops_the_number_and_keeps_the_claim():
+    """The right loss: the claim is the finding, the pointer is only its subject.
+
+    A note citing a ticket number INTEGER cannot hold is still a duplicate claim,
+    and unverified_dup_claim must still fire on it. Only the unusable number goes.
+    """
+    huge = "Duplicate of ticket #99999999999. Closing."
+    assert tf.parse_dup_target(huge) is None
+    assert tf.parse_dup_target("Duplicate of ticket #3098. Closing.") == 3098
+
+    row = tf.transform_row(
+        {"resolution_notes": huge, "created_at": "2025-01-01 10:00:00"}, {}
+    )
+    assert row["dup_claim_target"] is None
+    assert "unverified_dup_claim" in row["quality_flags"]

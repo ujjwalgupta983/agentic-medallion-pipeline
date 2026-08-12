@@ -889,3 +889,47 @@ def test_a_header_with_no_data_rows_is_zero_rows_and_not_an_error(tmp_path):
     header_only.write_text(",".join(SOURCE_COLUMNS) + "\n")
     assert bronze.read_header(header_only) == SOURCE_COLUMNS
     assert list(bronze.read_rows(header_only)) == []
+
+
+def test_a_field_larger_than_pythons_csv_default_still_lands(tmp_path):
+    """csv.field_size_limit is a Python default, and it used to be ours by accident.
+
+    A field over 131,072 characters raised `_csv.Error: field larger than field
+    limit` from inside the reader, aborting the WHOLE delivery -- every good row in
+    the file lost to one pasted stack trace. The cap is now chosen, not inherited.
+    Found by fuzzing, not by reading.
+    """
+    big = "x" * 200_000
+    path = tmp_path / "big_field.csv"
+    path.write_text(
+        ",".join(SOURCE_COLUMNS) + "\n"
+        + f"T1,2025-01-01 10:00:00,,HVAC,high,Open,HQ Floor 1,{big},A,B,C,1.00,4\n",
+        encoding="utf-8",
+    )
+    rows = list(bronze.read_rows(path))
+    assert len(rows) == 1
+    assert not rows[0].malformed
+    assert len(rows[0].content["description"]) == 200_000
+
+
+def test_the_field_cap_is_far_above_the_real_delivery_but_still_bounded(tmp_path):
+    """Both halves matter: generous enough not to bind, bounded enough to bound.
+
+    The longest field in data/raw_tickets.csv is 107 characters, so the cap has
+    four orders of magnitude of headroom. It is finite because a flush holds
+    page_size rows at once, and an unbounded field would let one row decide that
+    budget.
+    """
+    import csv as _csv
+
+    assert bronze.MAX_FIELD_CHARS == 1_000_000
+    assert _csv.field_size_limit() >= bronze.MAX_FIELD_CHARS
+    longest = max(
+        len(cell)
+        for row in _csv.reader(DATA_FILE.open(newline="", encoding="utf-8"))
+        for cell in row
+    )
+    assert longest * 1000 < bronze.MAX_FIELD_CHARS, (
+        f"the real delivery's longest field is {longest} chars; the cap should stay "
+        f"orders of magnitude above it"
+    )
