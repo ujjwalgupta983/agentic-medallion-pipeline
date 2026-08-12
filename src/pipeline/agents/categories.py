@@ -29,12 +29,14 @@ transform.py shrank this agent's input from 115 labels to 70 before it ran.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
 import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from pipeline.agents import llm, prompts
 from pipeline.config import ROOT
@@ -43,6 +45,14 @@ log = logging.getLogger(__name__)
 
 SEED_FILE = ROOT / "seeds" / "category_map.csv"
 RUN_LOG = ROOT / "agent_output" / "classification_run.json"
+
+# Where a dry run writes. NOT the seed: the deterministic half decides 39 of the
+# 70 labels, so pointing it at seeds/category_map.csv overwrites 30 reviewed
+# model rows and the 1 human override with nothing, and the next silver load
+# still exits 0 — flagged goes 8161 -> 8877 as 700+ tickets fall into
+# category_unmapped. Measured, not hypothetical: it is what `make agents-dry`
+# did before this file grew a default output path and the guard below.
+DRY_RUN_FILE = ROOT / "agent_output" / "category_map.dry_run.csv"
 
 # The closed set. A label must land on exactly one of these.
 CANONICAL: tuple[str, ...] = (
@@ -114,7 +124,10 @@ def split(labels: list[str]) -> tuple[dict[str, str], list[str]]:
 
 PROMPT_NAME = "classify_categories"
 
-_SCHEMA = {
+# Annotated rather than inferred: without it mypy reads the nested literal as
+# dict[str, object], and every caller that walks into it to narrow the enum
+# (evaluate.schema_for) fails on "object is not indexable".
+_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "mappings": {
@@ -263,7 +276,12 @@ def load_labels_from_db() -> list[tuple[str, int]]:
     from pipeline import db
     from pipeline.transform import needs_category_swap
 
-    with db.connect() as conn, conn.cursor() as cur:
+    # contextlib.closing, not a bare `with db.connect()`: psycopg2's connection
+    # context manager ends the TRANSACTION, not the connection — leaving `with`
+    # commits or rolls back and then hands the socket back open. Harmless in a
+    # CLI that exits, a leak the moment an agent runs inside a long-lived
+    # process. The query is read-only, so there is no transaction worth keeping.
+    with contextlib.closing(db.connect()) as conn, conn.cursor() as cur:
         cur.execute(
             "SELECT category, description, count(*) FROM bronze.tickets "
             "WHERE category IS NOT NULL AND category <> '' "
@@ -298,7 +316,8 @@ def write_seed(run: ClassificationRun, labels: dict[str, int], path: Path | None
         )
     with path.open("w", newline="") as fh:
         writer = csv.DictWriter(
-            fh, fieldnames=["raw_value", "canonical", "decided_by", "tickets", "confidence", "reason"]
+            fh,
+            fieldnames=["raw_value", "canonical", "decided_by", "tickets", "confidence", "reason"],
         )
         writer.writeheader()
         writer.writerows(rows)

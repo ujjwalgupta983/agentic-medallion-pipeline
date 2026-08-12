@@ -10,7 +10,7 @@ flowchart LR
   subgraph pipe["THE PIPELINE — make run · no API key · no network"]
     direction LR
     B["BRONZE<br/>what arrived<br/><br/>JSONB, keyed by name<br/>nothing cast or trimmed"]
-    S["SILVER<br/>what it means<br/><br/>21 typed columns<br/>bad field blanked and flagged"]
+    S["SILVER<br/>what it means<br/><br/>22 typed columns<br/>bad field blanked and flagged"]
     G["GOLD<br/>what is asked<br/><br/>3 views, each with<br/>its own denominator"]
     B --> S --> G
   end
@@ -20,17 +20,26 @@ flowchart LR
     A2["Semantic classification<br/>70 labels to 11 categories"]
     A1["Data quality<br/>profile in, rules out"]
     SEED["reviewed output<br/>committed to git"]
+    EVAL["make eval<br/>scores the prompt against<br/>the reviewed seed<br/>offline, no key"]
     A2 --> SEED
     A1 --> SEED
+    SEED --> EVAL
   end
 
+  RUNS[("public.pipeline_runs<br/>one row per stage per run")]
   Q["a question you can<br/>actually answer"]
 
   CSV --> B
   B -.->|"distinct values and a 5KB profile<br/>never the rows"| off
   SEED -.->|"read as a file at runtime"| S
+  B -.->|"run_id"| RUNS
+  S -.->|"run_id"| RUNS
   G --> Q
 ```
+
+Bronze and silver rows both carry the `run_id` of the run that wrote them, so lineage reads end to
+end in one direction: gold view → silver row → `run_id` → `pipeline_runs` → bronze row →
+`(source_file, source_row)` → the exact line of the exact file.
 
 ## The five ideas
 
@@ -39,7 +48,9 @@ flowchart LR
 
 2. **Bronze never judges.** Every value lands as the exact string that was in the file. `''`,
    `'N/A'` and `'NULL'` stay three distinct things, because three separate cleaning rules depend on
-   telling them apart.
+   telling them apart. It never overwrites either — but a redelivery that *changed* a line is
+   counted and named rather than dropped in silence, because a silent no-op is the one way this
+   pipeline could lose a fact.
 
 3. **Silver never deletes a row.** A bad field is blanked and named in `quality_flags`; the row
    survives and still counts everywhere it legitimately can. Silver's row count must equal bronze's
@@ -51,7 +62,10 @@ flowchart LR
 
 5. **The agents are beside the pipeline, not inside it.** They see distinct values and a summary —
    never the 10,280 rows — and their output is a reviewed file in git. So `make run` makes zero
-   network calls, needs no API key, costs nothing, and returns the same answer every time.
+   network calls, needs no API key, costs nothing, and returns the same answer every time. `make
+   eval` scores the classification prompt against that reviewed file, offline, by replaying a
+   committed cassette — which is why it can run in CI, and also why it is a *regression* harness:
+   the thing it scores against is the agent's own approved output.
 
 ## The one rule that explains most of the code
 

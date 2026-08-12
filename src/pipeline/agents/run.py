@@ -35,7 +35,10 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"\n  {len(labels)} distinct categories")
     print(f"    decided by code : {len(decided):>3}  ({sum(counts[v] for v in decided):,} tickets)")
-    print(f"    needs the model : {len(undecided):>3}  ({sum(counts[v] for v in undecided):,} tickets)")
+    print(
+        f"    needs the model : {len(undecided):>3}  "
+        f"({sum(counts[v] for v in undecided):,} tickets)"
+    )
 
     if args.dry_run:
         run = cat.ClassificationRun(decided_by_code=decided, decided_by_model={})

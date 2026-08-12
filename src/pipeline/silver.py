@@ -53,8 +53,13 @@ FROM {_BRONZE_SOURCE}
 ORDER BY source_file, source_row
 """
 
+# run_id is appended HERE rather than added to tf.SILVER_COLUMNS, because the
+# transform is a pure function of bronze and knows nothing about runs — giving
+# it a column it cannot compute would make it depend on the orchestration it is
+# deliberately independent of. Lineage is a property of the write, so it is
+# attached at the write.
 _INSERT = f"""
-INSERT INTO silver.tickets ({", ".join(tf.SILVER_COLUMNS)})
+INSERT INTO silver.tickets ({", ".join((*tf.SILVER_COLUMNS, "run_id"))})
 VALUES %s
 """
 
@@ -65,6 +70,7 @@ class LoadResult:
     rows_out: int
     flag_counts: dict[str, int]
     flagged_rows: int
+    run_id: int | None = None
 
     @property
     def clean_rows(self) -> int:
@@ -125,10 +131,13 @@ def _to_sql_value(value):
     return None if missing else value
 
 
-def _records(frame) -> list[tuple]:
-    """Frame -> list of tuples in SILVER_COLUMNS order, NULLs properly NULL."""
+def _records(frame, run_id: int | None) -> list[tuple]:
+    """Frame -> list of tuples in SILVER_COLUMNS order, NULLs properly NULL.
+
+    run_id rides along on the end, matching _INSERT's column list.
+    """
     return [
-        tuple(_to_sql_value(row[col]) for col in tf.SILVER_COLUMNS)
+        (*(_to_sql_value(row[col]) for col in tf.SILVER_COLUMNS), run_id)
         for row in frame.to_dict("records")
     ]
 
@@ -168,7 +177,12 @@ def load(conn: Connection, batch_size: int = 2_000) -> LoadResult:
                 # TRUNCATE and INSERT in the same transaction: readers see the
                 # old table until commit, and never an empty one.
                 cur.execute("TRUNCATE silver.tickets")
-                execute_values(cur, _INSERT, _records(result.frame), page_size=batch_size)
+                execute_values(
+                    cur,
+                    _INSERT,
+                    _records(result.frame, stats["run_id"]),
+                    page_size=batch_size,
+                )
 
             # THE HIGHEST-VALUE CHECK IN THE BUILD, and it runs before commit.
             # A join fan-out or a dropped row changes no test's expectations and
@@ -205,6 +219,7 @@ def load(conn: Connection, batch_size: int = 2_000) -> LoadResult:
         rows_out=silver_rows,
         flag_counts=result.flag_counts,
         flagged_rows=flagged,
+        run_id=stats["run_id"],
     )
 
 

@@ -28,18 +28,24 @@ Bronze never refuses a file. Drift is recorded, not fatal — the rows land, and
 anything that depends on a column being present fails downstream where it can be
 diagnosed, rather than at the door where refusing would lose the whole delivery.
 Re-running inserts nothing, because the primary key is the natural key.
+
+A redelivery that CHANGED a line is not overwritten either, but it is not
+ignored: the incoming row hash is compared against the stored one and every
+differing line number is counted, named in a warning and reported on the stage.
+A source that changed its mind about a row is news, and news that only a human
+can act on — bronze holds what arrived, so publishing the correction means
+loading it as a new source_file version, which is a decision, not a default.
 """
 
 from __future__ import annotations
 
 import csv
 import hashlib
-import json
 import logging
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from psycopg2.extensions import connection as Connection
@@ -54,6 +60,11 @@ log = logging.getLogger(__name__)
 # CSV's values, so joining on it can't manufacture a collision between two
 # different rows whose values happen to concatenate to the same string.
 _HASH_SEP = "\x1f"
+
+# How many changed line numbers to name. A redelivery of a regenerated export
+# can differ on every row, and 10,280 integers in one log line is not a message,
+# it is a denial of service on the reader. The count is always exact.
+_CHANGED_LOG_CAP = 20
 
 
 # --------------------------------------------------------------------------- #
@@ -190,6 +201,13 @@ class IngestResult:
     distinct_hashes: int
     drift: HeaderDrift | None = None
     columns_seen: tuple[str, ...] = field(default_factory=tuple)
+    # Rows that arrived with DIFFERENT content at a line number already loaded —
+    # a corrected redelivery. A subset of rows_skipped: nothing was written for
+    # them, which is the point. The count is exact; changed_rows is the first
+    # _CHANGED_LOG_CAP line numbers, enough to go and look at the file.
+    content_changed: int = 0
+    changed_rows: tuple[int, ...] = field(default_factory=tuple)
+    run_id: int | None = None
 
     @property
     def duplicate_rows(self) -> int:
@@ -282,6 +300,43 @@ INSERT INTO bronze.raw_tickets (record_metadata, record_content)
 VALUES %s
 ON CONFLICT (source_file, source_row) DO NOTHING
 """
+_INSERT_TEMPLATE = "(%(meta)s, %(content)s)"
+
+# The consumer of row_hash, and the reason it is computed on all 10,280 rows.
+# A file redelivered with a CORRECTED value at the same line number conflicts on
+# the natural key and is dropped by DO NOTHING above. Bronze must not overwrite
+# it — the layer holds what arrived — but dropping it in silence is the one way
+# this pipeline can lose a fact, so the conflict is read and reported instead.
+#
+# A READ, deliberately, rather than the `DO UPDATE SET record_metadata =
+# raw_tickets.record_metadata WHERE hash IS DISTINCT FROM excluded.hash
+# RETURNING` that would produce the same count in one statement:
+#
+#   1. DO UPDATE writes. A no-op SET still takes a row lock and still writes a
+#      new heap tuple, so the append-only table would be physically rewritten by
+#      the very event it is only supposed to observe — and the rewrite happens on
+#      exactly the rows somebody is about to investigate.
+#   2. Its RETURNING mixes inserted rows with conflicting ones, and rowcount
+#      becomes inserted + changed. The insert count — the number the idempotency
+#      claim rests on — would then need the `xmax <> 0` idiom to recover.
+#
+# Compared on row_hash, not content_hash: row_hash covers the 13 contract
+# columns only, so a delivery that merely gained a column does not report every
+# existing row as corrected.
+#
+# Measured cost of adding it, on the steady-state re-ingest where every row
+# conflicts: median 0.47s -> 0.58s over 7 paired runs of 10,280 rows, six
+# PK-indexed probes of 2,000 rows each. 0.1s to stop losing corrections.
+_CHANGED_PROBE = """
+SELECT incoming.source_row
+FROM (VALUES %s) AS incoming (source_file, source_row, row_hash)
+JOIN bronze.raw_tickets t
+  ON t.source_file = incoming.source_file::text
+ AND t.source_row  = incoming.source_row::int
+WHERE t.record_metadata ->> 'row_hash' IS DISTINCT FROM incoming.row_hash::text
+ORDER BY incoming.source_row
+"""
+_PROBE_TEMPLATE = "(%(source_file)s, %(source_row)s, %(row_hash)s)"
 
 
 def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) -> IngestResult:
@@ -289,7 +344,10 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
 
     `ON CONFLICT DO NOTHING` on the natural key is what makes a second run a
     no-op: rows are read again but nothing is written, so the table never needs
-    truncating and stays genuinely append-only.
+    truncating and stays genuinely append-only. A conflicting row whose CONTENT
+    differs from the stored one is still not written — but it is counted, named
+    in a warning and reported on the result, because "the source changed its mind
+    about N rows" is the one thing a silent no-op must not hide.
 
     Drift is recorded, never fatal. Refusing a file would lose the whole
     delivery to protect against a corruption this design has already made
@@ -297,7 +355,7 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
     """
     path = path or DATA_FILE
     source_file = path.name
-    ingested_at = datetime.now(timezone.utc).isoformat()
+    ingested_at = datetime.now(UTC).isoformat()
 
     header = read_header(path)
     drift = classify_header_drift(header)
@@ -307,16 +365,36 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
     with run_stage(conn, "bronze") as stats:
         rows_read = malformed = inserted = 0
         hashes: set[str] = set()
-        batch: list[tuple] = []
+        changed: list[int] = []
+        batch: list[dict[str, object]] = []
 
-        def flush() -> int:
+        def flush() -> tuple[int, list[int]]:
+            """Probe for content drift, then insert. Returns (inserted, changed)."""
             if not batch:
-                return 0
+                return 0, []
             with conn.cursor() as cur:
-                execute_values(cur, _INSERT, batch, page_size=len(batch))
+                # Probed BEFORE the insert, so the comparison is against what the
+                # table already held. After it, every row just inserted would join
+                # to itself and compare equal — 10,280 pointless lookups on a
+                # first load, and a subtler thing to reason about for no gain.
+                drifted = execute_values(
+                    cur,
+                    _CHANGED_PROBE,
+                    batch,
+                    template=_PROBE_TEMPLATE,
+                    page_size=len(batch),
+                    fetch=True,
+                )
+                execute_values(
+                    cur, _INSERT, batch, template=_INSERT_TEMPLATE, page_size=len(batch)
+                )
+                # rowcount is the inserted count only because page_size ==
+                # len(batch): execute_values sends one statement per page and
+                # rowcount reports the LAST one, so a smaller page would count a
+                # fraction of the batch and report it as the whole.
                 n = cur.rowcount
             batch.clear()
-            return n
+            return n, [r[0] for r in drifted]
 
         for row in read_rows(path):
             rows_read += 1
@@ -324,6 +402,11 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
                 "source_file": source_file,
                 "source_row": row.source_row,
                 "ingested_at": ingested_at,
+                # The run that LANDED this row. Never rewritten, because a
+                # re-run's ON CONFLICT DO NOTHING leaves the metadata alone —
+                # so it keeps naming the run that actually wrote the row rather
+                # than the most recent one to have read the file.
+                "run_id": stats["run_id"],
                 "row_hash": row.row_hash,
                 "content_hash": row.content_hash,
             }
@@ -343,12 +426,37 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
             else:
                 hashes.add(row.row_hash)
 
-            batch.append((Json(meta), Json(row.content)))
+            batch.append(
+                {
+                    "source_file": source_file,
+                    "source_row": row.source_row,
+                    "row_hash": row.row_hash,
+                    "meta": Json(meta),
+                    "content": Json(row.content),
+                }
+            )
             if len(batch) >= batch_size:
-                inserted += flush()
+                n, drifted = flush()
+                inserted += n
+                changed.extend(drifted)
 
-        inserted += flush()
+        n, drifted = flush()
+        inserted += n
+        changed.extend(drifted)
         conn.commit()
+
+        named = changed[:_CHANGED_LOG_CAP]
+        if changed:
+            log.warning(
+                "%s: %d row(s) arrived with DIFFERENT content at a line number "
+                "already loaded. NOTHING WAS OVERWRITTEN — bronze holds what "
+                "arrived first. source_row %s%s. If the correction should be "
+                "published, load it as a new source_file version",
+                source_file,
+                len(changed),
+                named,
+                f" (+{len(changed) - len(named)} more)" if len(changed) > len(named) else "",
+            )
 
         result = IngestResult(
             rows_read=rows_read,
@@ -358,12 +466,16 @@ def ingest(conn: Connection, path: Path | None = None, batch_size: int = 2_000) 
             distinct_hashes=len(hashes),
             drift=drift,
             columns_seen=header,
+            content_changed=len(changed),
+            changed_rows=tuple(named),
+            run_id=stats["run_id"],
         )
         stats["rows_in"] = rows_read
         stats["rows_out"] = inserted
         stats["detail"] = (
             f"skipped={result.rows_skipped} malformed={malformed} "
-            f"duplicate_rows={result.duplicate_rows}"
+            f"duplicate_rows={result.duplicate_rows} "
+            f"content_changed={result.content_changed}"
             + (f" drift={drift.kind}/{drift.severity}" if drift else "")
         )
 

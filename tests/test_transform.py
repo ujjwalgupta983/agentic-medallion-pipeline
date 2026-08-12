@@ -84,7 +84,8 @@ def test_grain_survives_a_duplicated_seed_key():
     """
     frame = pd.DataFrame(
         [
-            {"source_file": "f.csv", "source_row": i, "category": "HVAC", "created_at": "2024-01-01"}
+            {"source_file": "f.csv", "source_row": i, "category": "HVAC",
+             "created_at": "2024-01-01"}
             for i in range(1, 6)
         ]
     )
@@ -678,7 +679,10 @@ def test_swap_thresholds_sit_in_a_clean_gap(raw_rows):
 
 
 def test_swap_actually_exchanges_the_values(silver, raw_rows):
-    idx = [i for i, r in enumerate(raw_rows) if tf.needs_category_swap(r["category"], r["description"])]
+    idx = [
+        i for i, r in enumerate(raw_rows)
+        if tf.needs_category_swap(r["category"], r["description"])
+    ]
     for i in idx[:10]:
         assert silver.iloc[i]["category"] == raw_rows[i]["description"]
         assert silver.iloc[i]["description"] == raw_rows[i]["category"]
@@ -694,7 +698,8 @@ def test_swap_repair_shrinks_the_agent_workload(raw_rows):
     before = len({r["category"] for r in raw_rows})
     after = len(
         {
-            (r["description"] if tf.needs_category_swap(r["category"], r["description"]) else r["category"])
+            (r["description"] if tf.needs_category_swap(r["category"], r["description"])
+             else r["category"])
             for r in raw_rows
         }
     )
@@ -704,7 +709,10 @@ def test_swap_repair_shrinks_the_agent_workload(raw_rows):
 
 def test_swap_runs_before_test_row_detection(silver, raw_rows):
     """Ordering: downstream rules must see the corrected columns."""
-    idx = [i for i, r in enumerate(raw_rows) if tf.needs_category_swap(r["category"], r["description"])]
+    idx = [
+        i for i, r in enumerate(raw_rows)
+        if tf.needs_category_swap(r["category"], r["description"])
+    ]
     assert not silver.iloc[idx]["is_test_row"].any()
 
 

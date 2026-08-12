@@ -10,11 +10,20 @@ and hasn't quietly absorbed the world knowledge it is being measured against.
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 import pytest
 
+from pipeline.agents import cassette as tapes
 from pipeline.agents import categories as cat
 from pipeline.agents import llm
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_cassette(monkeypatch):
+    """A cassette left in the developer's shell must not steer these tests."""
+    monkeypatch.delenv(tapes.ENV_MODE, raising=False)
+    monkeypatch.delenv(tapes.ENV_PATH, raising=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -176,7 +185,8 @@ def test_off_enum_answers_are_dropped_not_stored(monkeypatch):
         llm, "complete",
         lambda *a, **k: _fake_completion({"mappings": [
             {"raw_value": "Exterminator", "canonical": "PEST", "confidence": .98, "reason": "ok"},
-            {"raw_value": "Sprinkler", "canonical": "PLUMBING_MAYBE", "confidence": .5, "reason": "?"},
+            {"raw_value": "Sprinkler", "canonical": "PLUMBING_MAYBE",
+             "confidence": .5, "reason": "?"},
         ]}),
     )
     run = cat.classify([("Exterminator", 276), ("Sprinkler", 213)])
@@ -304,3 +314,235 @@ def test_prompt_still_carries_the_closed_set_and_escape_hatches():
     body = prompts.load("classify_categories").user_template
     for c in cat.CANONICAL:
         assert c in body, f"{c} missing from the prompt"
+
+
+# --------------------------------------------------------------------------- #
+# Truncation, and the record/replay seam
+#
+# No test here touches the network: the fake below stands in for urlopen, and
+# every replay test additionally arms a urlopen that fails the test if reached.
+# --------------------------------------------------------------------------- #
+
+
+class _FakeResponse:
+    def __init__(self, payload: dict):
+        self._payload = payload
+
+    def read(self) -> bytes:
+        return json.dumps(self._payload).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> Literal[False]:
+        return False
+
+
+def _reply(text: str = '{"mappings": []}', *, finish_reason: str = "stop", **usage) -> dict:
+    return {
+        "model": "fake/model",
+        "choices": [{"message": {"content": text}, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 11, "completion_tokens": 22, **usage},
+    }
+
+
+def _serve(monkeypatch, payload: dict, sent: list | None = None) -> None:
+    """Answer the next call from `payload`, optionally capturing the request body."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
+
+    def urlopen(req, timeout=None):
+        if sent is not None:
+            sent.append(json.loads(req.data))
+        return _FakeResponse(payload)
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", urlopen)
+
+
+def _forbid_network(monkeypatch) -> None:
+    def urlopen(req, timeout=None):
+        raise AssertionError("replay reached the network")
+
+    monkeypatch.setattr(llm.urllib.request, "urlopen", urlopen)
+
+
+def test_truncation_is_named_as_truncation_not_as_bad_json(monkeypatch):
+    """P5. Left unchecked this surfaces from extract_json as 'no JSON found in
+    reply', which reads as a prompt-formatting bug and costs the next engineer an
+    afternoon on the wrong file."""
+    _serve(monkeypatch, _reply('{"rules": [{"rule_id": "co', finish_reason="length"))
+    with pytest.raises(llm.LLMUnavailable, match="truncated"):
+        llm.complete("hello")
+
+
+def test_a_complete_reply_is_not_mistaken_for_a_truncated_one(monkeypatch):
+    _serve(monkeypatch, _reply())
+    assert llm.complete("hello").text == '{"mappings": []}'
+
+
+def test_max_tokens_is_sent_and_overridable(monkeypatch):
+    sent: list[dict] = []
+    _serve(monkeypatch, _reply(), sent)
+    llm.complete("hello")
+    llm.complete("hello", max_tokens=64)
+    assert sent[0]["max_tokens"] == llm.DEFAULT_MAX_TOKENS
+    assert sent[1]["max_tokens"] == 64
+
+
+def test_the_default_limit_clears_the_longest_output_either_agent_asks_for():
+    """1348 is what the quality agent's 12 rules x 5 prose fields actually cost in
+    agent_output/dq_rules.json. A default below that is a limit that truncates."""
+    assert llm.DEFAULT_MAX_TOKENS >= 2 * 1348
+
+
+def test_record_then_replay_round_trips_without_a_key(tmp_path, monkeypatch):
+    path = tmp_path / "tape.json"
+    _serve(monkeypatch, _reply('{"mappings": [1]}'))
+    live = llm.complete("hello", system="be terse", cassette=tapes.Cassette(tapes.RECORD, path))
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    _forbid_network(monkeypatch)
+    replayed = llm.complete("hello", system="be terse", cassette=tapes.Cassette(tapes.REPLAY, path))
+    assert replayed == live
+
+
+def test_a_cassette_holds_several_interactions(tmp_path, monkeypatch):
+    """One file per eval sweep, not one file per call — so recording the second
+    prompt must not lose the first."""
+    path = tmp_path / "tape.json"
+    record = tapes.Cassette(tapes.RECORD, path)
+    _serve(monkeypatch, _reply("first"))
+    llm.complete("one", cassette=record)
+    _serve(monkeypatch, _reply("second"))
+    llm.complete("two", cassette=record)
+
+    _forbid_network(monkeypatch)
+    replay = tapes.Cassette(tapes.REPLAY, path)
+    assert llm.complete("one", cassette=replay).text == "first"
+    assert llm.complete("two", cassette=replay).text == "second"
+
+
+def test_a_changed_prompt_is_a_loud_miss_not_a_stale_answer(tmp_path, monkeypatch):
+    """THE PROPERTY THE EVAL HARNESS RESTS ON. Scoring prompt v3 against v2's
+    recorded replies would report a number that measures nothing."""
+    path = tmp_path / "tape.json"
+    _serve(monkeypatch, _reply("recorded for v2"))
+    llm.complete("v2 prompt", cassette=tapes.Cassette(tapes.RECORD, path))
+
+    _forbid_network(monkeypatch)
+    with pytest.raises(tapes.CassetteMiss) as exc:
+        llm.complete("v3 prompt", cassette=tapes.Cassette(tapes.REPLAY, path))
+    key = tapes.key_for(model=llm.DEFAULT_MODEL, system=None, prompt="v3 prompt")
+    assert key in str(exc.value)
+
+
+def test_a_changed_system_prompt_is_also_a_miss(tmp_path, monkeypatch):
+    path = tmp_path / "tape.json"
+    _serve(monkeypatch, _reply())
+    llm.complete("same", system="A", cassette=tapes.Cassette(tapes.RECORD, path))
+    _forbid_network(monkeypatch)
+    with pytest.raises(tapes.CassetteMiss):
+        llm.complete("same", system="B", cassette=tapes.Cassette(tapes.REPLAY, path))
+
+
+def test_replaying_a_cassette_that_does_not_exist_names_the_file(tmp_path, monkeypatch):
+    _forbid_network(monkeypatch)
+    missing = tmp_path / "nope.json"
+    with pytest.raises(tapes.CassetteMiss, match="nope.json"):
+        llm.complete("hello", cassette=tapes.Cassette(tapes.REPLAY, missing))
+
+
+def test_a_miss_is_not_an_llm_unavailable(tmp_path, monkeypatch):
+    """run.py and quality.py both catch LLMUnavailable and print 'cannot reach a
+    model'. A miss diagnosed that way sends you looking for an API key you do not
+    need."""
+    _forbid_network(monkeypatch)
+    with pytest.raises(tapes.CassetteMiss):
+        llm.complete("hello", cassette=tapes.Cassette(tapes.REPLAY, tmp_path / "t.json"))
+    assert not issubclass(tapes.CassetteMiss, llm.LLMUnavailable)
+
+
+def test_the_environment_can_drive_replay(tmp_path, monkeypatch):
+    """How CI uses this: two env vars, no code change in either agent."""
+    path = tmp_path / "tape.json"
+    _serve(monkeypatch, _reply("from the tape"))
+    llm.complete("hello", cassette=tapes.Cassette(tapes.RECORD, path))
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    _forbid_network(monkeypatch)
+    monkeypatch.setenv(tapes.ENV_MODE, tapes.REPLAY)
+    monkeypatch.setenv(tapes.ENV_PATH, str(path))
+    assert llm.complete("hello").text == "from the tape"
+
+
+def test_a_caller_that_wants_a_live_call_gets_one_whatever_the_environment_says(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "tape.json"
+    _serve(monkeypatch, _reply("live"))
+    monkeypatch.setenv(tapes.ENV_MODE, tapes.REPLAY)
+    monkeypatch.setenv(tapes.ENV_PATH, str(path))
+    assert llm.complete("hello", cassette=tapes.LIVE).text == "live"
+
+
+def test_a_path_alone_does_not_silently_turn_into_a_replay(monkeypatch):
+    """The accident this seam exists to prevent: a stale LLM_CASSETTE in a shell
+    serving recorded answers to what was meant to be a real run."""
+    monkeypatch.setenv(tapes.ENV_PATH, "/tmp/whatever.json")
+    with pytest.raises(ValueError, match=tapes.ENV_MODE):
+        llm.complete("hello")
+
+
+def test_an_unknown_mode_is_rejected(monkeypatch):
+    monkeypatch.setenv(tapes.ENV_MODE, "replayy")
+    monkeypatch.setenv(tapes.ENV_PATH, "/tmp/whatever.json")
+    with pytest.raises(ValueError, match="replayy"):
+        llm.complete("hello")
+
+
+def test_mode_off_is_todays_behaviour(monkeypatch):
+    monkeypatch.setenv(tapes.ENV_MODE, tapes.OFF)
+    assert tapes.from_env() is None
+
+
+def test_keys_are_stable_and_separate_the_three_inputs():
+    base = {"model": "m", "system": "s", "prompt": "p"}
+    assert tapes.key_for(**base) == tapes.key_for(**base)
+    variants = {tapes.key_for(**{**base, field: "x"}) for field in base}
+    assert len(variants) == 3 and tapes.key_for(**base) not in variants
+
+
+def test_a_hand_edited_cassette_missing_a_field_fails_at_the_tape(tmp_path):
+    """Not three frames later as a TypeError inside Completion."""
+    path = tmp_path / "tape.json"
+    path.write_text(json.dumps({
+        "version": tapes.FORMAT_VERSION,
+        "interactions": {"abc": {"request": {}, "response": {"text": "hi"}}},
+    }))
+    with pytest.raises(tapes.CassetteError, match="prompt_tokens"):
+        tapes.Cassette(tapes.REPLAY, path).read("abc")
+
+
+def test_a_cassette_from_a_future_format_is_not_guessed_at(tmp_path):
+    path = tmp_path / "tape.json"
+    path.write_text(json.dumps({"version": 99, "interactions": {}}))
+    with pytest.raises(tapes.CassetteError, match="99"):
+        tapes.Cassette(tapes.REPLAY, path).read("abc")
+
+
+def test_a_cassette_records_the_request_it_answered(tmp_path, monkeypatch):
+    """A miss is diagnosed by diffing the recorded prompt against the live one,
+    which a bare hash cannot support."""
+    path = tmp_path / "tape.json"
+    _serve(monkeypatch, _reply())
+    llm.complete("the prompt", system="the system", cassette=tapes.Cassette(tapes.RECORD, path))
+    entry = next(iter(json.loads(path.read_text())["interactions"].values()))
+    assert entry["request"] == {
+        "model": llm.DEFAULT_MODEL,
+        "system": "the system",
+        "prompt": "the prompt",
+    }
+
+
+def test_a_mode_that_needs_a_path_will_not_be_constructed_without_one():
+    with pytest.raises(ValueError, match="needs a path"):
+        tapes.Cassette(tapes.REPLAY)

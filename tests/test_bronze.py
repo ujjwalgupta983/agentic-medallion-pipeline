@@ -351,10 +351,16 @@ def test_ingest_loads_every_row(conn):
 
 @pytest.mark.integration
 def test_ingest_is_idempotent(conn):
-    """The whole point of the natural key. A second run writes nothing."""
+    """The whole point of the natural key. A second run writes nothing.
+
+    And has nothing to report: the same file re-read must not look like a
+    corrected redelivery, or the drift counter below would cry wolf on 10,280
+    rows every night.
+    """
     result = bronze.ingest(conn)
     assert result.rows_inserted == 0
     assert result.rows_skipped == EXPECTED_ROWS
+    assert result.content_changed == 0
     assert bronze.count(conn) == EXPECTED_ROWS
 
 
@@ -454,8 +460,174 @@ def test_run_was_logged(conn):
 
 
 # --------------------------------------------------------------------------- #
+# A corrected redelivery — detected, not swallowed, not applied
+#
+# `ON CONFLICT DO NOTHING` makes a re-run free, and that is also how it can lose
+# a fact: a file redelivered with a CORRECTED value at the same line number
+# conflicts and is dropped without a word. Bronze still refuses to overwrite it
+# — the layer holds what arrived — so the only acceptable behaviour is to say so.
+# --------------------------------------------------------------------------- #
+
+
+def _delivery(path, costs):
+    """Write a small well-formed file: one row per cost, everything else fixed."""
+    with path.open("w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(E)
+        for i, cost in enumerate(costs, start=1):
+            row = {c: f"v_{c}" for c in E}
+            row.update(ticket_id=f"TKT-{i}", cost=cost)
+            writer.writerow([row[c] for c in E])
+    return path
+
+
+@pytest.fixture
+def delivery(conn, tmp_path):
+    """A file of our own to land and redeliver, whose rows leave again.
+
+    The cleanup is not tidiness: bronze.raw_tickets is one side of the grain
+    gate, so rows left behind here would fail every later bronze == silver check
+    in the session for a reason that has nothing to do with the code under test.
+    """
+    path = tmp_path / "redelivery_probe.csv"
+    try:
+        yield path
+    finally:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM bronze.raw_tickets WHERE source_file = %s", (path.name,)
+            )
+        conn.commit()
+
+
+@pytest.mark.integration
+def test_a_corrected_redelivery_is_detected_and_not_overwritten(conn, delivery):
+    """The correctness hole this counter exists to close.
+
+    Before it, this second ingest reported `inserted=0 already_present=N`, status
+    ok, and no log line — the correction simply did not exist anywhere.
+    """
+    _delivery(delivery, ["10.00", "20.00", "30.00"])
+    first = bronze.ingest(conn, delivery)
+    assert (first.rows_inserted, first.content_changed) == (3, 0)
+
+    _delivery(delivery, ["10.00", "99999.99", "30.00"])
+    second = bronze.ingest(conn, delivery)
+
+    assert second.content_changed == 1
+    assert second.changed_rows == (2,), "the affected line must be named"
+
+    # Still append-only. Detecting the correction must not become applying it:
+    # what bronze holds is what arrived first, and publishing the new value is a
+    # human's decision to load a new source_file version.
+    assert second.rows_inserted == 0
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT cost FROM bronze.tickets WHERE source_file = %s ORDER BY source_row",
+            (delivery.name,),
+        )
+        assert [r[0] for r in cur.fetchall()] == ["10.00", "20.00", "30.00"]
+
+
+@pytest.mark.integration
+def test_an_unchanged_redelivery_reports_nothing(conn, delivery):
+    """The other half of the claim. A counter that fires on every re-run is
+    noise, and noise is how a real correction goes unread."""
+    _delivery(delivery, ["10.00", "20.00", "30.00"])
+    bronze.ingest(conn, delivery)
+    assert bronze.ingest(conn, delivery).content_changed == 0
+
+
+@pytest.mark.integration
+def test_the_named_lines_are_capped_but_the_count_is_exact(conn, delivery):
+    """A regenerated export can differ on every row. 10,280 integers in one log
+    line is not a message; the count is what has to stay exact."""
+    n = bronze._CHANGED_LOG_CAP + 5
+    _delivery(delivery, [f"{i}.00" for i in range(n)])
+    bronze.ingest(conn, delivery)
+
+    _delivery(delivery, [f"{i}.99" for i in range(n)])
+    result = bronze.ingest(conn, delivery)
+
+    assert result.content_changed == n
+    assert len(result.changed_rows) == bronze._CHANGED_LOG_CAP
+    assert result.changed_rows[0] == 1  # in file order, so the list is a place to start
+
+
+@pytest.mark.integration
+def test_a_malformed_line_is_not_reported_as_a_correction(conn, delivery):
+    """A malformed line carries no content and an empty hash on both sides. It
+    is already reported as malformed; reporting it again as changed content
+    would be a second alarm for one fact."""
+    _delivery(delivery, ["10.00"])
+    with delivery.open("a", newline="") as fh:
+        fh.write("TKT-2,2024-01-01\n")
+    first = bronze.ingest(conn, delivery)
+    assert first.malformed == 1
+
+    assert bronze.ingest(conn, delivery).content_changed == 0
+
+
+# --------------------------------------------------------------------------- #
+# Run lineage — which run landed this row
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.integration
+def test_a_bronze_row_names_the_run_that_landed_it(conn, delivery):
+    """`ingested_at` says when, `run_id` says which run — and the second is the
+    one that joins to what the pipeline recorded about itself."""
+    _delivery(delivery, ["10.00"])
+    result = bronze.ingest(conn, delivery)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT run_id FROM bronze.tickets WHERE source_file = %s", (delivery.name,)
+        )
+        assert [r[0] for r in cur.fetchall()] == [result.run_id]
+        cur.execute(
+            "SELECT stage, status FROM public.pipeline_runs WHERE run_id = %s",
+            (result.run_id,),
+        )
+        assert cur.fetchone() == ("bronze", "ok")
+
+
+@pytest.mark.integration
+def test_a_re_run_does_not_restamp_the_rows_it_did_not_write(conn, delivery):
+    """Append-only applies to the lineage too. ON CONFLICT DO NOTHING leaves the
+    metadata alone, so the id keeps naming the run that actually wrote the row
+    rather than the last one to have read the file."""
+    _delivery(delivery, ["10.00"])
+    landed = bronze.ingest(conn, delivery)
+    again = bronze.ingest(conn, delivery)
+    assert again.run_id != landed.run_id
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT run_id FROM bronze.tickets WHERE source_file = %s", (delivery.name,)
+        )
+        assert cur.fetchone()[0] == landed.run_id
+
+
+# --------------------------------------------------------------------------- #
 # run_stage failure semantics
 # --------------------------------------------------------------------------- #
+
+
+@pytest.mark.integration
+def test_run_stage_hands_the_run_id_to_the_caller(conn):
+    """The id has to leave `run_stage` or no row can carry it, and a run log
+    nothing points at answers 'when did the pipeline run', never 'which rows'."""
+    from pipeline import db as dbmod
+
+    with dbmod.run_stage(conn, "probe") as stats:
+        run_id = stats["run_id"]
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT stage, status FROM public.pipeline_runs WHERE run_id = %s", (run_id,)
+        )
+        assert cur.fetchone() == ("probe", "ok")
 
 
 @pytest.mark.integration
