@@ -1,5 +1,5 @@
 .PHONY: up down run tags test test-all coverage lint health agents agents-dry agent-cost \
-        quality quality-dry clean eval eval-live eval-ablation
+        quality quality-dry triage triage-dry clean eval eval-live eval-ablation
 
 up:            ## start Postgres and wait for it to be healthy
 	docker compose up -d --wait
@@ -88,6 +88,16 @@ quality-dry:   ## the profile only — no key, no network
 # limitation: an agent run whose artefact was never committed is invisible here.
 agent-cost:    ## load agent token/latency artefacts into public.agent_runs and report
 	uv run python -m pipeline.agents.telemetry
+
+# The third agent, and the only one that is actually agentic: it CHOOSES tools,
+# LOOPS on what they return, and REMEMBERS what it concluded before. Outside
+# `make run` on purpose -- pipeline.run makes zero network calls by construction,
+# and an LLM in the nightly load turns a vendor outage into a warehouse outage.
+triage:        ## explain the last run's flag drift (needs OPENROUTER_API_KEY)
+	uv run python -m pipeline.agents.triage
+
+triage-dry:    ## the drift and every tool's answer -- no key, no model
+	uv run python -m pipeline.agents.triage --dry-run
 
 eval:          ## score prompt v2 against the reviewed seed — no key, no network, CI-safe
 	uv run python -m pipeline.agents.evaluate

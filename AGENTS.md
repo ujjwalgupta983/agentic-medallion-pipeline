@@ -32,8 +32,8 @@ No API key is needed for anything you will normally do. Only `make agents`, `mak
 make lint        # ruff check, then mypy. Fail-fast: mypy does not run if ruff fails.
                  # Gates COMPLEXITY (C901) and statements (PLR0915), not just style —
                  # so a function that grows past the limit fails the build
-make test        # 530 unit tests, no database
-make test-all    # 773 tests
+make test        # 535 unit tests, no database
+make test-all    # 786 tests
 make coverage    # 95% statement coverage, if you want to check you did not drop it
 ```
 
@@ -93,16 +93,22 @@ right answer is known independently, and expectations are arithmetic done in the
 calling `transform.py`. It found a bug no regression test could — see its docstring. If you change a
 cleaning rule, add the oracle case, not just the pinned count.
 
-**10. `tests/fixtures/category_golden.csv` is deliberately frozen.**
+**10. The triage agent writes exactly ONE table and never bronze/silver/gold.**
+`public.triage_verdicts`, enforced by a test that greps the module for writes to any other
+relation. It proposes patches; a human applies them. The reason is measured, not stylistic: 2 of
+the 12 rules the quality agent proposed were wrong and one would have left `-1` live in a SUMmed
+column. It also stays out of `make run` — see invariant 1.
+
+**11. `tests/fixtures/category_golden.csv` is deliberately frozen.**
 It is a byte copy of an earlier state of the seed. Tests rely on it *not* tracking the live seed. Do
 not regenerate it.
 
-**11. `column_tags` is in `STAGES` but not `DEFAULT_STAGES`, on purpose.**
+**12. `column_tags` is in `STAGES` but not `DEFAULT_STAGES`, on purpose.**
 It costs ~0.5s of a ~1.3s run and nothing in `src/`, `sql/` or `analysis/` reads
 `bronze.column_tags`. Do not "fix" `make run` by putting it back; the flip condition is the first
 consumer. It must stay in `STAGES` because the summary table orders rows by `STAGES.index`.
 
-**12. `config.EXPECTED_ROWS = 10_280` pins the test suite to the canonical delivery.**
+**13. `config.EXPECTED_ROWS = 10_280` pins the test suite to the canonical delivery.**
 Loading a second file (e.g. the 50k sample) makes the suite fail until you
 `make clean && make up && make run`. That is expected, not a bug.
 
@@ -139,8 +145,10 @@ src/pipeline/column_tags.py    metadata tagging from value shapes — OPT-IN, no
 src/pipeline/transform.py      ALL cleaning — pure, no database, testable without Postgres
 src/pipeline/silver.py         load, grain invariant, flag counts, drift alarm
 src/pipeline/gold.py           view application, verification, health renderer
-src/pipeline/agents/           profiler, two agents, OpenRouter client, eval harness, cassette
-sql/                           schema.sql · silver.sql · gold.sql · column_tags.sql · agent_runs.sql
+src/pipeline/agents/           profiler, three agents, OpenRouter client, eval harness, cassette
+src/pipeline/agents/triage.py  the only agentic one: tools + a loop + memory
+sql/                           schema.sql · silver.sql · gold.sql · column_tags.sql ·
+                               agent_runs.sql · triage.sql
 prompts/*.md                   versioned prompts — v2 plus two unrun ablations
 seeds/category_map.csv         the classification agent's reviewed output; decided_by is provenance
 scripts/                       dev tools: sample generator, dataflow GIF. Not part of the package
