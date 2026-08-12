@@ -60,7 +60,7 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.12"
-files = ["src", "tests", "analysis"]
+files = ["src", "tests", "analysis", "scripts"]
 # Deliberately not strict. pandas and psycopg2 are untyped here (see the
 # override below), so every frame and cursor is Any and `--strict` would demand
 # annotations on hundreds of expressions nobody can usefully type. These four
