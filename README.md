@@ -19,7 +19,7 @@ cd agentic-medallion-pipeline
 uv sync --all-extras --python 3.12
 
 docker compose up -d --wait      # Postgres 16 on host port 5434
-make run                         # bronze -> silver -> gold, ~1.3s
+make run                         # bronze -> silver -> gold, 1.3-1.6s
 ```
 
 That is the whole thing. `make run` is idempotent — run it twice and the second inserts nothing.
