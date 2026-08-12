@@ -1,6 +1,6 @@
 # High-level design
 
-One CSV of 10,280 messy support tickets in; three queryable business views out. Two LLM agents sit
+One CSV of 10,280 messy support tickets in; three queryable business views out. Three LLM agents sit
 beside the pipeline rather than inside it.
 
 ```mermaid
@@ -18,12 +18,14 @@ flowchart LR
 
   subgraph off["THE AGENTS — make agents · per delivery, by a human"]
     direction TB
-    A2["Semantic classification<br/>70 labels to 11 categories"]
+    A2["Semantic classification<br/>only labels the seed<br/>has never decided"]
     A1["Data quality<br/>profile in, rules out"]
+    A3["Drift triage<br/>picks tools, loops,<br/>remembers verdicts"]
     SEED["reviewed output<br/>committed to git"]
     EVAL["make eval<br/>scores the prompt against<br/>the reviewed seed<br/>offline, no key"]
     A2 --> SEED
     A1 --> SEED
+    A3 --> VERDICT["triage_verdicts<br/>its memory across runs"]
     SEED --> EVAL
   end
 
@@ -40,6 +42,13 @@ flowchart LR
   RUNS --> HEALTH
   G --> Q
 ```
+
+**They are not the same shape.** `categories` and `quality` each make one structured call: a
+deterministic step prepares the input, the model answers once, and a schema validates what comes
+back. `triage` works differently — it chooses among read-only tools, feeds each answer into its next
+decision, and keeps its conclusions in `public.triage_verdicts` so a recurrence is recognisable. One
+shape suits a bounded question with a known input; the other suits an open one where the next query
+depends on the last answer.
 
 The agents run **per delivery, not once**. `make agents` sends the model only the labels
 `seeds/category_map.csv` does not already decide, so a delivery that introduces no new spellings
