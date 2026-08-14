@@ -32,9 +32,9 @@ That is the whole thing. `make run` is idempotent — run it twice and the secon
 |---|---|
 | `make run` | the pipeline: bronze → silver → gold. Deterministic, no key, no network |
 | `make ingest` | **one command for an operator**: `make run`, then report or investigate what changed |
-| `make test` | 544 unit tests — **no database needed** |
-| `make test-all` | 800 tests including integration |
-| `make coverage` | statement coverage — **94%** over 3,202 statements |
+| `make test` | 546 unit tests — **no database needed** |
+| `make test-all` | 804 tests including integration |
+| `make coverage` | statement coverage — **95%** over 3,241 statements |
 | `make lint` | `ruff check` + `mypy`, including complexity and length limits |
 | `make eval` | scores the classification prompt against the reviewed seed — **offline, no key** |
 | `make tags` | metadata auto-tagging — **opt-in**, see [good to have #2](#4-the-good-to-have-list--what-was-built) |
@@ -105,7 +105,7 @@ redelivery with a *changed* value is counted and named rather than silently drop
 
 **Silver — what it means.** 22 typed columns and exactly the same 10,280 rows, asserted every run.
 All cleaning lives in `transform.py`, which takes a DataFrame and returns one and **never opens a
-database** — which is what makes 544 of the tests run without Postgres.
+database** — which is what makes 546 of the tests run without Postgres.
 
 **Gold — what the business asks.** Three plain views. No metric ships without its coverage on the
 same row, and `gold.verify()` re-derives each view's denominator at build time, because a row
@@ -407,7 +407,7 @@ the evidence disappears with the rows. So silver records the claim, flags it, an
 
 ## Verification
 
-**800 tests pass at 94% statement coverage.** `make test` runs 544 of them with no database in ~10
+**804 tests pass at 95% statement coverage.** `make test` runs 546 of them with no database in ~10
 seconds. `make lint` gates complexity and statement count, not just style — 212 functions, median 12
 lines. CI runs three jobs on every push, asserts idempotency by running the pipeline twice, and
 recomputes the coverage number below so it cannot go stale.
@@ -437,18 +437,18 @@ src/pipeline/agents/telemetry.py      202      9    96%
 src/pipeline/agents/profile.py        180      9    95%
 src/pipeline/agents/cassette.py        81      5    94%
 src/pipeline/agents/categories.py     166     17    90%
-src/pipeline/agents/triage.py         168     23    86%
+src/pipeline/agents/triage.py         173     21    88%
 src/pipeline/agents/llm.py             93     15    84%
 src/pipeline/agents/quality.py        204     46    77%
 src/pipeline/agents/run.py             49     18    63%
 -----------------------------------------------------------------
-TOTAL                                3202    180    94%
+TOTAL                                3241    178    95%
 
-8 files skipped due to complete coverage.   # including bronze.py
+9 files skipped due to complete coverage.   # including bronze.py
 ```
 
 **The three lowest numbers are the honest ones and they are all the same fact:** `agents/run.py`
-(59%), `agents/quality.py` (77%) and `agents/llm.py` (84%) are the code that needs an API key and a
+(63%), `agents/quality.py` (77%) and `agents/llm.py` (84%) are the code that needs an API key and a
 network. What is *not* covered there is the live-call path — everything reachable without a key is.
 The pipeline itself sits at 97–99%, which is the part a reviewer would actually run.
 

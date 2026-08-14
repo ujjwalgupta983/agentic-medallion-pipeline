@@ -168,10 +168,10 @@ If asked whether it fixes it:
 
 ```bash
 make lint              # 3s — ruff + mypy, and it gates complexity, not just style
-make test              # 11s — 543 tests, no database needed
+make test              # 11s — 546 tests, no database needed
 ```
 
-> "543 of the tests need no database at all. But the number I'd actually point at is
+> "546 of the tests need no database at all. But the number I'd actually point at is
 > five: five real bugs, found by two suites that ask questions the other 790 can't."
 
 > "I fuzzed it with 26 hostile CSVs. `1e309` in a cost column — Python parses that as
